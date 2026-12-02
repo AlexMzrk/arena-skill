@@ -86,16 +86,23 @@ page says.
    rigour, user empathy first, edge cases first, speed...). That is 2,160 different cards. The
    dealer gives each agent its own, with no repeats. When there is an answer you rejected, half of
    them read it and half get only what you disliked about it, so it cannot pull the whole field
-   toward it. With `--screen`, a judge per group of up to 10 then ranks the solutions, and only the
+   toward it. Each one also writes a three-line note: how it read the task, its approach, and what it
+   rejected. With `--screen`, a judge per group of up to 10 then ranks the solutions, and only the
    best 2 of each group enter the bracket.
-2. **Attack.** Solutions are paired, and the pairing avoids putting two agents with the same
+2. **Shape check.** Right after the spawn, before `--screen` and the bracket, one judge reads up to
+   10 solutions with their notes and says how the field read the task. If they differ but read it
+   the same way, the bracket runs. If they all reach about the same answer, the run stops and asks
+   you: take the judge's first pick now and skip the bracket, or run it anyway. If they read the
+   task in different ways, it stops and shows you the readings, so you can say which one you meant
+   before the bracket compares answers to different questions. One call.
+3. **Attack.** Solutions are paired, and the pairing avoids putting two agents with the same
    reasoning mode against each other. Each side attacks the other's solution through its own card:
    what is wrong, what requirement it missed, the exact input that breaks it. Up to 7 attacks,
    labelled FATAL, MAJOR or MINOR.
-3. **Defend.** Each side answers every attack it took, conceding or rebutting with evidence, then
+4. **Defend.** Each side answers every attack it took, conceding or rebutting with evidence, then
    rewrites its solution to fix everything it conceded, without letting it grow: the judge sees how
    many words each solution gained.
-4. **Judge.** A separate judge sub-agent reads both revised solutions, checks every attack itself
+5. **Judge.** A separate judge sub-agent reads both revised solutions, checks every attack itself
    against both of them, and scores both on [the rubric](skills/arena/rubric.md): correctness 30,
    completeness against the task 25, robustness to the attacks raised 20, specificity 15, clarity
    10. The judge never sees the cards. `bracket.py` reads the weights from the rubric and does the
@@ -105,14 +112,14 @@ page says.
    decides. For taste tasks, `--rubric creative` swaps in
    [a rubric](skills/arena/rubric-creative.md) that rewards fit, impact and distinctiveness, so the
    safest, blandest answer does not win just because it gives attackers the least to hit.
-5. **Repeat.** The survivors carry their revised solutions into the next round. An odd number means
+6. **Repeat.** The survivors carry their revised solutions into the next round. An odd number means
    one bye, never to the same agent twice while anyone else is waiting for one.
-6. **Synthesis**, with `--synth`. Single elimination throws the losers away whole, even the one
+7. **Synthesis**, with `--synth`. Single elimination throws the losers away whole, even the one
    thing a runner-up did better. An editor takes the champion and brings in what the finalist and
    semifinalists did better, keeping the champion's approach. Three judges then compare the edit
    with the champion as it won, blind, and the majority decides which one leaves the arena. If the
    editor finds nothing worth taking, nothing is judged. 4 more calls.
-7. **Result.** One solution left. You get it, the attacks it survived, its card and the round count.
+8. **Result.** One solution left. You get it, the attacks it survived, its card and the round count.
    If you started from an answer you rejected, a last judge compares the winner with it blind and
    the skill tells you the score, even when the old answer wins.
 
@@ -121,6 +128,7 @@ The 100-agent bracket, from `python3 skills/arena/bracket.py plan --full`:
 ```
   round  alive  matches  bye  sub-agent calls  waves
   spawn    100        -    -              100     10
+  shape    100        -    -                1      1
       1    100       50    -              250     25
       2     50       25    -              125     13
       3     25       12  yes               60      8
@@ -128,7 +136,7 @@ The 100-agent bracket, from `python3 skills/arena/bracket.py plan --full`:
       5      7        3  yes               15      3
       6      4        2    -               14      3
       7      2        1    -                7      3
-  total                                 601     70
+  total                                 602     71
 
   alive per round: 100 -> 50 -> 25 -> 13 -> 7 -> 4 -> 2 -> 1
 ```
@@ -145,20 +153,22 @@ The skill is free. The tokens are yours, and 100 agents is a lot of them.
 
 | agents | rounds | sub-agent calls | waves of 10 |
 | --- | --- | --- | --- |
-| 100, `--full` | 7 | 601 | 70 |
-| 64 | 6 | 385 | 49 |
-| 32 | 5 | 193 | 28 |
-| 16, the default | 4 | 97 | 16 |
-| 8 | 3 | 49 | 10 |
+| 100, `--full` | 7 | 602 | 71 |
+| 64 | 6 | 386 | 50 |
+| 32 | 5 | 194 | 29 |
+| 16, the default | 4 | 98 | 17 |
+| 8 | 3 | 50 | 11 |
 
 `--screen` cuts the field before the bracket: one judge per group of up to 10 ranks it and the best
-2 go on, so 100 agents become 20 and the run costs 209 calls in 28 waves (64: 142, 32: 77, 16: 39).
+2 go on, so 100 agents become 20 and the run costs 210 calls in 29 waves (64: 143, 32: 78, 16: 40).
 Most of the bill was round 1, full matches between weak solutions; the screen keeps the variety of
 100 different cards for a third of the price. The trade: 80 solutions leave on one judge's ranking
 instead of a match, which is why each group keeps two, not one.
 
-Add one call when there is a rejected answer to beat. Every call reads the task and one or two
-solutions, so the bill grows with the size of the task. The default 16 covers everyday things.
+Add one call when there is a rejected answer to beat. When the shape check finds that the solutions
+agree and you take its first pick, the bracket is skipped: 16 agents then cost 17 calls. Every call
+reads the task and one or two solutions, so the bill grows with the size of the task. The default
+16 covers everyday things.
 Save `--full` for the answer that matters. `--model sonnet --judge-model opus` runs the
 competitors on a cheaper model and keeps the strongest one for the verdicts. The skill prints these numbers before it starts, and `python3 skills/arena/bracket.py plan --agents N` prints them any time.
 
@@ -173,6 +183,7 @@ python3 bracket.py next                     # what to do now, with the exact com
 python3 bracket.py prompts attack           # write every sub-agent brief, list the jobs in waves
 python3 bracket.py fail r2-m03.a017.defend  # stand-ins for a job that failed twice (never a judge)
 python3 bracket.py flags --ack              # jobs that flagged text trying to steer them; --ack goes on
+python3 bracket.py shape --take             # what the shape check found; after a stop, --take or --ack
 python3 bracket.py pairings                 # this round's matches, including the bye
 python3 bracket.py collect                  # record the judges' verdicts
 python3 bracket.py record r3-m07 a042 --reason "..."   # or record one by hand
@@ -199,7 +210,7 @@ up to 144 agents, no two agents even share two of their three parts.
 
 **A competitor is its card plus its solution file.** Sub-agents do not remember anything between
 calls, so when competitor a017 attacks in round 3, that is a fresh sub-agent handed a017's card and
-a017's latest solution. 16 competitors make 97 calls, 100 make 601.
+a017's latest solution. 16 competitors make 98 calls, 100 make 602.
 
 **"The best answer" means the one that survived every match.** The judges are Claude too, scoring
 against a written rubric that is in this repo for you to read and change. What you get is the
@@ -208,7 +219,7 @@ attacks it survived, and why it tells you straight when the answer you rejected 
 
 **100 agents do not all run at the same moment.** Claude Code runs at most 10 tool calls at once by
 default (the `CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY` setting), so the arena runs in waves of 10. The
-spawn is 10 waves, the whole 100-agent run is 70, and it takes a while. If you raise that limit,
+spawn is 10 waves, the whole 100-agent run is 71, and it takes a while. If you raise that limit,
 pass `--wave` to match.
 
 **`--headless` runs the arena outside the chat.** `bracket.py run` drives every phase itself and
@@ -246,6 +257,11 @@ itself about prompts or prompt injection will flag a lot: say yes once and the r
 **It never edits your project.** Code changes come back as a diff or as full files inside the
 winning answer. Applying them is your call, and the skill asks. `.arena/` gets its own
 `.gitignore`, so the run files stay out of `git status`.
+
+**The shape check is one judge's view of at most 10 solutions.** A wrong "converged" or a weak first
+pick costs quality, which is why the run stops and asks instead of deciding for you. Saying "run the
+bracket" always runs the full bracket. The notes the competitors write go to that judge and to the
+synthesis editor only: the bracket's judges never see them.
 
 **The same seed gives the same cards and the same bracket.** Not the same answers. The model is not
 deterministic.

@@ -49,6 +49,17 @@ def load(d):
         return json.load(fh)
 
 
+def settle_shape(d, shape="varied"):
+    """Write a shape verdict that ranks the sample as dealt, and collect it, the way the shape
+    judge and `collect` would. For tests that write a later phase's files by hand."""
+    sample = load(d)["shape"]["sample"]
+    os.makedirs(os.path.join(d, "r0"), exist_ok=True)
+    write(B.shape_out(d), json.dumps({"shape": shape, "readings": [{"reading": "the task as asked", "ids": sample}],
+                                      "ranking": sample, "reason": "fake"}))
+    r = cli("collect", "--dir", d)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 class TempDir(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="arena-test-")
@@ -207,9 +218,11 @@ class Plan(unittest.TestCase):
     def test_numbers(self):
         self.assertEqual(B.bracket_sizes(100), [100, 50, 25, 13, 7, 4, 2, 1])
         t = B.plan_totals(100)
-        self.assertEqual((t["rounds"], t["calls"], t["waves"]), (7, 601, 70))
+        self.assertEqual((t["rounds"], t["calls"], t["waves"]), (7, 602, 71))
         t = B.plan_totals(16)
-        self.assertEqual((t["rounds"], t["calls"], t["waves"]), (4, 97, 16))
+        self.assertEqual((t["rounds"], t["calls"], t["waves"]), (4, 98, 17))
+        self.assertEqual((B.plan_totals(2)["calls"], B.plan_totals(1)["calls"]), (2 + 1 + 4 + 3, 1),
+                         "one shape call from 2 agents up")
 
     def test_panel_in_the_last_two_rounds(self):
         self.assertEqual([B.judges_in(100, r) for r in range(1, 8)], [1, 1, 1, 1, 1, 3, 3])
@@ -279,6 +292,11 @@ class FullPipelineWithFakeAgents(TempDir):
             if phase == "spawn":
                 body = "Salt on the wind, from %s." % j["agent"]
                 write(j["outputs"][0], body)
+                write(j["outputs"][1], "Reading: a haiku\nApproach: plain\nRejected: none\n")
+            elif phase == "shape":
+                v = {"shape": "varied", "readings": [{"reading": "a haiku about the sea", "ids": j["sample"]}],
+                     "ranking": list(reversed(j["sample"])), "reason": "fake"}
+                write(j["outputs"][0], json.dumps(v))
             elif phase == "attack":
                 write(j["outputs"][0], "ATTACK 1 [MINOR] too short\nWhere: line 1\nProblem: it is short.\n")
             elif phase == "defend":
@@ -334,10 +352,15 @@ class FullPipelineWithFakeAgents(TempDir):
                     self.assertIn("NOT satisfied", brief)
                 if phase == "judge":
                     self.assertNotIn("Reasoning mode", brief, "judges never see the cards")
+                    self.assertNotIn(".why.md", brief, "bracket judges never see the notes")
+                if phase == "shape":
+                    for aid in j["sample"]:
+                        self.assertIn(B.why_out(d, aid), brief)
             self.fake_outputs(state, phase, jobs, rng)
             self.ok("check", phase, "--dir", d)
         self.assertEqual(seen[-1], "done")
         self.assertIn("spawn", seen)
+        self.assertLess(seen.index("shape"), seen.index("attack"))
         self.assertIn("final", seen)
         self.assertEqual(seen.count("advance"), 3, "5 agents take 3 rounds")
         state = load(d)
@@ -367,6 +390,7 @@ class FullPipelineWithFakeAgents(TempDir):
     def test_unreadable_verdict_is_set_aside_and_rerun(self):
         d = os.path.join(self.tmp, "bad")
         self.ok("init", "--agents", 2, "--seed", 1, "--task", "t", "--dir", d)
+        settle_shape(d)
         state = load(d)
         m = state["rounds"][0]["matches"][0]
         path = B.verdict_out(d, 1, m["id"], 1)
@@ -395,10 +419,14 @@ class FailedJobs(TempDir):
     def test_failed_spawn_has_no_solution(self):
         os.makedirs(os.path.join(self.d, "r0"))
         write(B.spawn_out(self.d, self.a), "real work")
+        self.assertIn("NEXT: spawn. 2 of 2", self.ok("next", "--dir", self.d), "a solution without its note is not done")
+        self.fail(self.a + ".spawn")
         self.assertIn("already has all its outputs", self.fail(self.a + ".spawn"))
         self.fail(self.b + ".spawn")
         self.assertEqual(read(B.spawn_out(self.d, self.a)), "real work")
+        self.assertEqual(read(B.why_out(self.d, self.a)), "NO OUTPUT\n", "a missing note gets a stand-in too")
         self.assertEqual(read(B.spawn_out(self.d, self.b)), "NO OUTPUT\n")
+        self.assertEqual(read(B.why_out(self.d, self.b)), "NO OUTPUT\n")
 
     def test_failed_attack_is_no_attacks(self):
         os.makedirs(os.path.join(self.d, "r0"))
@@ -420,6 +448,8 @@ class FailedJobs(TempDir):
         self.assertEqual(read(B.defense_out(self.d, 1, self.mid, self.b)), "NO OUTPUT\n")
         for aid in (self.a, self.b):
             self.assertEqual(read(B.revised_out(self.d, 1, self.mid, aid)), "solution of %s" % aid)
+            write(B.why_out(self.d, aid), "Reading: x\n")
+        settle_shape(self.d)
         self.assertIn("NEXT: judge", self.ok("next", "--dir", self.d))
 
     def test_judges_and_unknown_jobs_are_refused(self):
@@ -438,6 +468,7 @@ class Panel(TempDir):
         self.ok("init", "--agents", 2, "--seed", 1, "--task", "t", "--dir", self.d)
         m = load(self.d)["rounds"][0]["matches"][0]
         self.mid, self.a, self.b = m["id"], m["a"], m["b"]
+        settle_shape(self.d)
         os.makedirs(os.path.join(self.d, "r1"))
 
     def verdict(self, k, high, low):
@@ -575,6 +606,12 @@ if any(p and p in job_id for p in os.environ.get("FAKE_FLAG", "").split(",")):
 s = {k: 7 for k, _ in state["weights"]}
 if job["kind"] == "competitor":
     put(job["outputs"][0], "solution by %%s" %% job["agent"])
+    put(job["outputs"][1], "Reading: the task\nApproach: %%s\nRejected: none\n" %% job["agent"])
+elif job["kind"] == "shape":
+    ids, shape = job["sample"], os.environ.get("FAKE_SHAPE") or "varied"
+    halves = [ids[::2], ids[1::2]] if shape == "diverged" else [ids]
+    put(job["outputs"][0], json.dumps({"shape": shape, "ranking": sorted(ids, reverse=True), "reason": "fake",
+                                       "readings": [{"reading": "reading %%d" %% k, "ids": h} for k, h in enumerate(halves, 1)]}))
 elif job["kind"] == "attacker":
     put(job["outputs"][0], "ATTACK 1 [MINOR] short\n")
 elif job["kind"] == "defender":
@@ -608,11 +645,11 @@ class HeadlessRun(TempDir):
         self.log = os.path.join(self.tmp, "calls.jsonl")
         self.d = os.path.join(self.tmp, "run")
 
-    def run_arena(self, *init, fail="", lack="", same="", flag=""):
+    def run_arena(self, *init, fail="", lack="", same="", flag="", shape=""):
         if not os.path.exists(os.path.join(self.d, "arena.json")):
             self.ok("init", "--seed", 3, "--task", "t", "--dir", self.d, *init)
         env = dict(os.environ, FAKE_LOG=self.log, FAKE_FAIL=fail, FAKE_LACK=lack, FAKE_SYNTH_SAME=same,
-                   FAKE_FLAG=flag)
+                   FAKE_FLAG=flag, FAKE_SHAPE=shape)
         return subprocess.run([sys.executable, BRACKET, "run", "--dir", self.d, "--claude", self.fake, "--parallel", "4"],
                               capture_output=True, text=True, env=env)
 
@@ -739,6 +776,45 @@ class HeadlessRun(TempDir):
         self.assertIn("r1-m01.judge1", flagged)
         self.assertIn("saw text in their material", self.ok("winner", "--dir", self.d))
 
+    def test_a_converged_shape_stops_the_run_and_take_skips_the_bracket(self):
+        base = os.path.join(self.tmp, "old.md")
+        write(base, "old answer")
+        r = self.run_arena("--agents", 8, "--synth", "--baseline-file", base, shape="converged")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("STOPPED for the shape check", r.stdout)
+        self.assertIn(" shape --take ", r.stdout)
+        self.assertEqual(len(self.calls()), 8 + 1)
+        self.assertEqual(self.run_arena().returncode, 4, "still stopped until the user decides")
+        self.assertEqual(len(self.calls()), 8 + 1)
+        self.ok("shape", "--take", "--dir", self.d)
+        r = self.run_arena()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = load(self.d)
+        ranking = state["shape"]["result"]["ranking"]
+        self.assertEqual(state["champion"], ranking[0])
+        jobs = [c["job"] for c in self.calls()]
+        self.assertEqual(len(jobs), 8 + 1 + 1 + 3 + 1, "spawn, shape, the edit, its 3 judges, the final check")
+        self.assertFalse([j for j in jobs if j.startswith("r1-")])
+        self.assertEqual(B.runners_up(state), ranking[1:4])
+        brief = read(B.prompt_path(self.d, None, "synth.merge"))
+        for aid in ranking[1:4]:
+            self.assertIn("- %s (note: %s)" % (B.spawn_out(self.d, aid), B.why_out(self.d, aid)), brief)
+        self.assertIn("The runners-up, in the judge's order", brief)
+        self.assertIn("nothing attacked the champion. The judge's ranking, with its reason: %s" % B.shape_out(self.d),
+                      brief)
+        self.assertNotIn("rounds", brief.split("=== THE TASK ===")[0])
+
+    def test_a_diverged_shape_stops_and_ack_runs_the_bracket(self):
+        r = self.run_arena("--agents", 4, shape="diverged")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("reading 2", r.stdout)
+        self.assertNotIn("--take", r.stdout)
+        self.ok("shape", "--ack", "--dir", self.d)
+        r = self.run_arena()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.calls()), B.plan_totals(4)["calls"])
+        self.assertTrue(load(self.d)["champion"])
+
     def test_an_old_cli_is_refused_before_anything_runs(self):
         r = self.run_arena("--agents", 2, lack="--safe-mode")
         self.assertEqual(r.returncode, 2)
@@ -792,8 +868,8 @@ class Screening(TempDir):
 
     def test_plan_and_panels_count_from_the_bracket(self):
         t = B.plan_totals(100, screen=True)
-        self.assertEqual((t["screen_groups"], t["entrants"], t["rounds"], t["calls"]), (10, 20, 5, 209))
-        self.assertEqual(B.plan_totals(16, screen=True)["calls"], 39)
+        self.assertEqual((t["screen_groups"], t["entrants"], t["rounds"], t["calls"]), (10, 20, 5, 210))
+        self.assertEqual(B.plan_totals(16, screen=True)["calls"], 40)
         self.assertEqual([B.judges_in(20, r) for r in range(1, 6)], [1, 1, 1, 3, 3])
         r = cli("plan", "--agents", 10, "--screen")
         self.assertEqual(r.returncode, 2)
@@ -802,10 +878,10 @@ class Screening(TempDir):
     def test_a_bad_ranking_is_set_aside_and_nothing_opens(self):
         d = os.path.join(self.tmp, "run")
         self.ok("init", "--agents", 12, "--seed", 2, "--task", "t", "--screen", "--dir", d)
+        settle_shape(d)
         state = load(d)
         self.assertEqual(state["rounds"], [], "round 1 waits for the screening")
         g1, g2 = state["screen"]["groups"]
-        os.makedirs(os.path.join(d, "r0"))
         write(B.screen_out(d, "g01"), json.dumps({"ranking": ["a999", g1[0]]}))
         write(B.screen_out(d, "g02"), json.dumps({"ranking": g2}))
         results = B.collect(state)
@@ -818,6 +894,127 @@ class Screening(TempDir):
         write(B.screen_out(d, "g01"), json.dumps({"ranking": [g1[3], g1[1], "nonsense"]}))
         B.collect(state)
         self.assertEqual(sorted(state["rounds"][0]["alive"]), sorted([g1[3], g1[1], g2[0], g2[1]]))
+
+
+class ShapeCheck(TempDir):
+    """One judge after the spawn: varied goes on, converged and diverged stop for the user."""
+
+    def start(self, n, *extra):
+        d = os.path.join(self.tmp, "run")
+        self.ok("init", "--agents", n, "--seed", 4, "--task", "t", "--dir", d, *extra)
+        os.makedirs(os.path.join(d, "r0"))
+        for aid in load(d)["agents"]:
+            write(B.spawn_out(d, aid), "solution by %s" % aid)
+            write(B.why_out(d, aid), "Reading: t\nApproach: %s\nRejected: none\n" % aid)
+        return d
+
+    def verdict(self, d, shape, readings=None, ranking=None):
+        sample = load(d)["shape"]["sample"]
+        write(B.shape_out(d), json.dumps({
+            "shape": shape, "readings": readings or [{"reading": "the task as asked", "ids": sample}],
+            "ranking": sample if ranking is None else ranking, "reason": "fake reason"}))
+        return sample
+
+    def test_sample_is_at_most_10_and_fixed_by_the_seed(self):
+        data = B.load_strategies()
+        api = os.path.join(self.tmp, "api")
+        sample = B.new_state(16, 5, data, api)["shape"]["sample"]
+        self.assertEqual(len(set(sample)), 10)
+        self.assertTrue(set(sample) <= set(B.agent_ids(16)))
+        self.assertEqual(sample, B.new_state(16, 5, data, api)["shape"]["sample"])
+        self.assertNotEqual(sample, B.new_state(16, 6, data, api)["shape"]["sample"])
+        self.assertEqual(sorted(B.new_state(6, 5, data, api)["shape"]["sample"]), B.agent_ids(6))
+        self.assertIsNone(B.new_state(1, 5, data, api)["shape"])
+
+    def test_briefs_name_the_notes(self):
+        d = self.start(12)
+        self.ok("prompts", "spawn", "--dir", d)
+        self.assertIn(B.why_out(d, "a001"), read(B.prompt_path(d, 0, "a001.spawn")))
+        self.assertIn("NEXT: shape. 1 of 1", self.ok("next", "--dir", d))
+        self.assertIn("round 0, shape: 1 job(s)", self.ok("prompts", "shape", "--dir", d))
+        brief = read(B.prompt_path(d, 0, "shape.judge"))
+        sample = load(d)["shape"]["sample"]
+        for aid in B.agent_ids(12):
+            self.assertEqual(B.why_out(d, aid) in brief, aid in sample, aid)
+        self.assertIn("You read 10 of them.", brief)
+        self.assertIn(B.flag_out(d, "shape.judge"), brief)
+        self.assertNotRegex(brief, r"\{\{\w+\}\}")
+
+    def test_varied_goes_on_to_round_1(self):
+        d = self.start(4)
+        self.verdict(d, "varied")
+        self.assertIn("NEXT: collect", self.ok("next", "--dir", d))
+        out = self.ok("collect", "--dir", d)
+        self.assertIn("varied, 1 reading(s)", out)
+        self.assertNotIn("match(es) recorded", out)
+        self.assertIn("NEXT: attack", self.ok("next", "--dir", d))
+        self.assertIn("shape: varied, the bracket runs", self.ok("status", "--dir", d))
+
+    def test_converged_stops_and_take_skips_the_bracket(self):
+        base = os.path.join(self.tmp, "old.md")
+        write(base, "old answer")
+        d = self.start(6, "--baseline-file", base)
+        sample = self.verdict(d, "converged")
+        self.ok("collect", "--dir", d)
+        out = self.ok("next", "--dir", d)
+        self.assertIn("STOP: shape.", out)
+        self.assertIn("first pick: %s. fake reason" % sample[0], out)
+        self.assertIn("(%d sub-agent calls fewer)" % sum(r["calls"] for r in B.plan_rows(6)), out)
+        self.assertIn(" shape --take ", out)
+        self.assertIn(" shape --ack ", out)
+        self.assertIn("shape: converged, stopped until the user decides", self.ok("status", "--dir", d))
+        self.ok("shape", "--take", "--dir", d)
+        state = load(d)
+        self.assertEqual((state["champion"], state["rounds"]), (sample[0], []))
+        out = sorted(a for a, v in state["agents"].items() if v["eliminated_by"] == "shape")
+        self.assertEqual(out, sorted(set(B.agent_ids(6)) - {sample[0]}))
+        self.assertIn("NEXT: final", self.ok("next", "--dir", d))
+        self.ok("prompts", "final", "--dir", d)
+        self.assertIn("a judge ranked one of them first of 6.", read(B.prompt_path(d, None, "final.judge")))
+        s = {k: 7 for k, _ in W}
+        write(B.final_out(d), json.dumps({"scores": {"X": dict(s, correctness=9), "Y": s}, "winner": "X"}))
+        self.ok("collect", "--dir", d)
+        self.assertIn("DONE", self.ok("next", "--dir", d))
+        won = self.ok("winner", "--dir", d)
+        self.assertIn("rounds    none: the user took the shape judge's first pick of 6", won)
+        self.assertIn("converged, 1 reading(s), ranked 1 of 6", won)
+        self.assertEqual(json.loads(self.ok("winner", "--json", "--dir", d))["shape"]["decision"], "take")
+        self.assertEqual(cli("shape", "--ack", "--dir", d).returncode, 2, "the user decides once")
+
+    def test_diverged_stops_and_ack_runs_the_bracket(self):
+        d = self.start(4)
+        sample = load(d)["shape"]["sample"]
+        self.verdict(d, "diverged", readings=[{"reading": "sort by date", "ids": sample[:2]},
+                                              {"reading": "sort by name", "ids": sample[2:] + ["a999"]}])
+        self.ok("collect", "--dir", d)
+        out = self.ok("next", "--dir", d)
+        self.assertIn("STOP: shape.", out)
+        self.assertIn("reading 2 (%s): sort by name" % ", ".join(sample[2:]), out)
+        self.assertIn("which one they meant", out)
+        self.assertNotIn("--take", out)
+        r = cli("shape", "--take", "--dir", d)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("only for a converged shape", r.stderr)
+        self.ok("shape", "--ack", "--dir", d)
+        self.assertIn("NEXT: attack", self.ok("next", "--dir", d))
+        self.assertIn("shape: diverged, the user said run the bracket", self.ok("status", "--dir", d))
+
+    def test_a_bad_verdict_is_set_aside_and_rerun(self):
+        d = self.start(4)
+        sample = load(d)["shape"]["sample"]
+        one = [{"reading": "r", "ids": sample}]
+        for bad in ({"shape": "maybe", "readings": one, "ranking": sample},
+                    {"shape": "varied", "readings": one, "ranking": sample[:-1] + ["a999"]},
+                    {"shape": "varied", "readings": [], "ranking": sample}):
+            write(B.shape_out(d), json.dumps(bad))
+            r = cli("collect", "--dir", d)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("unreadable", r.stdout)
+            self.assertTrue(os.path.exists(B.shape_out(d) + ".unreadable"))
+            self.assertIn("NEXT: shape. 1 of 1", self.ok("next", "--dir", d))
+        r = cli("fail", "shape.judge", "--dir", d)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("fresh run", r.stderr)
 
 
 class Guards(TempDir):

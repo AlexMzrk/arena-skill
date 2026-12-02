@@ -54,14 +54,17 @@ DEFAULT_WAVE = 10          # Claude Code runs at most 10 tool calls at once by d
 ROOT = ".arena"
 LATEST = "LATEST"
 STATE_FILE = "arena.json"
-PHASES = ("spawn", "screen", "attack", "defend", "judge", "synth", "synthjudge", "final")
-TEMPLATES = ("competitor", "screen", "attacker", "defender", "judge", "synth", "synthjudge", "final")
-JUDGES = ("screen", "judge", "synthjudge", "final")   # job kinds, and the phases that run them
+PHASES = ("spawn", "shape", "screen", "attack", "defend", "judge", "synth", "synthjudge", "final")
+TEMPLATES = ("competitor", "shape", "screen", "attacker", "defender", "judge", "synth", "synthjudge", "final")
+JUDGES = ("shape", "screen", "judge", "synthjudge", "final")   # job kinds, and the phases that run them
 CALLS_BEFORE_JUDGING = 4   # 2 attacks, 2 defenses per match
 PANEL_ROUNDS = 2           # the last rounds, where one wrong verdict costs the most
 PANEL_JUDGES = 3
 SCREEN_GROUP = 10          # at most this many solutions per screening judge
 SCREEN_KEEP = 2            # the best of each group that enter the bracket
+SHAPE_SAMPLE = 10          # at most this many solutions for the shape judge
+SHAPES = ("converged", "diverged", "varied")
+RANKED_RUNNERS_UP = 3      # a champion the shape judge ranked first: the editor borrows from the next 3
 DEFAULT_PARALLEL = 10
 DEFAULT_TIMEOUT = 1200     # seconds per sub-agent job in `run`
 JUDGE_TRIES = 3
@@ -247,6 +250,14 @@ def spawn_out(d, aid):
     return os.path.join(d, "r0", aid + ".md")
 
 
+def why_out(d, aid):
+    return os.path.join(d, "r0", aid + ".why.md")
+
+
+def shape_out(d):
+    return os.path.join(d, "r0", "shape.json")
+
+
 def screen_out(d, gid):
     return os.path.join(d, "r0", "screen.%s.json" % gid)
 
@@ -317,6 +328,14 @@ def screen_groups(ids, seed):
     return [ids[i::k] for i in range(k)]
 
 
+def shape_sample(ids, seed):
+    """At most SHAPE_SAMPLE solutions for the shape judge, dealt by the seed, in a shuffled
+    order so the order the judge reads them in means nothing."""
+    ids = list(ids)
+    random.Random("arena-shape:%s" % seed).shuffle(ids)
+    return ids[:SHAPE_SAMPLE]
+
+
 def screen_entrants(n):
     return SCREEN_KEEP * math.ceil(n / SCREEN_GROUP)
 
@@ -356,6 +375,7 @@ def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False, scr
         "rounds": [],
         "champion": None,
         "final": None,
+        "shape": {"sample": shape_sample(ids, seed), "result": None, "decision": None} if n > 1 else None,
         "screen": {"groups": screen_groups(ids, seed), "result": None} if screen else None,
         "bracket_n": screen_entrants(n) if screen else n,
     }
@@ -500,6 +520,88 @@ def alive_ids(state):
     return sorted(a for a, v in state["agents"].items() if v["alive"])
 
 
+# ---------------------------------------------------------------- the shape check
+
+def shape_open(state):
+    sh = state.get("shape")
+    return bool(sh and not sh.get("result"))
+
+
+def shape_stopped(state):
+    """True when the shape judge said converged or diverged and the user has not decided yet."""
+    sh = state.get("shape")
+    return bool(sh and sh.get("result") and not sh.get("decision"))
+
+
+def champion_taken(state):
+    """True when the champion is the shape judge's first pick, with no bracket."""
+    return (state.get("shape") or {}).get("decision") == "take"
+
+
+def _shape_verdict(path, sample):
+    """The shape judge's verdict, checked: a known shape, at least one reading, and a ranking
+    of every sampled solution. Ids outside the sample are dropped."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        v = extract_json(fh.read())
+    if not isinstance(v, dict):
+        raise ArenaError("verdict is not a JSON object")
+    shape = str(v.get("shape") or "").strip().lower()
+    if shape not in SHAPES:
+        raise ArenaError("shape is not one of %s" % ", ".join(SHAPES))
+
+    def ids(raw):
+        out = []
+        for x in raw if isinstance(raw, list) else []:
+            aid = str(x).strip().lower()
+            if aid in sample and aid not in out:
+                out.append(aid)
+        return out
+    ranking = ids(v.get("ranking"))
+    if len(ranking) != len(sample):
+        raise ArenaError("the ranking names %d of the %d solutions it was given" % (len(ranking), len(sample)))
+    readings = []
+    for r in v.get("readings") if isinstance(v.get("readings"), list) else []:
+        text = str(r.get("reading") or "").strip() if isinstance(r, dict) else ""
+        if text:
+            readings.append({"reading": text[:300], "ids": ids(r.get("ids"))})
+    if not readings:
+        raise ArenaError("verdict has no readings")
+    return {"shape": shape, "readings": readings, "ranking": ranking, "reason": str(v.get("reason") or "")[:400]}
+
+
+def collect_shape(state):
+    """Read the shape judge's verdict. Varied goes on to the bracket; converged and diverged
+    stop the run until the user decides (`shape --take` or `shape --ack`)."""
+    sh = state["shape"]
+    path = shape_out(state["dir"])
+    if not _has_output(path):
+        return [("shape", "missing", "")]
+    try:
+        sh["result"] = _shape_verdict(path, sh["sample"])
+    except ArenaError as e:
+        os.replace(path, path + ".unreadable")
+        return [("shape", "unreadable", str(e))]
+    res = sh["result"]
+    if res["shape"] == "varied":
+        sh["decision"] = "bracket"
+    return [("shape", "recorded", "%s, %d reading(s), %s first%s"
+             % (res["shape"], len(res["readings"]), res["ranking"][0],
+                "" if sh["decision"] else ". The run stops until the user decides"))]
+
+
+def take_first(state):
+    """The user took the shape judge's first pick: it is the champion, and the screening and
+    the bracket are skipped. The synthesis and the final check still run."""
+    sh = state["shape"]
+    champ = sh["result"]["ranking"][0]
+    sh["decision"] = "take"
+    for aid, a in state["agents"].items():
+        if aid != champ:
+            a["alive"], a["eliminated_in"], a["eliminated_by"] = False, 0, "shape"
+    state["rounds"], state["screen"] = [], None
+    open_round(state, [champ])
+
+
 # ---------------------------------------------------------------- screening
 
 def screen_open(state):
@@ -560,8 +662,11 @@ def collect_screen(state):
 # ---------------------------------------------------------------- synthesis
 
 def runners_up(state):
-    """The agents eliminated in the last two rounds, latest first: the finalist and the
-    semifinalists. The synthesis editor borrows from these."""
+    """The synthesis editor borrows from these. After a bracket: the agents eliminated in the
+    last two rounds, latest first (the finalist and the semifinalists). After `shape --take`:
+    the next RANKED_RUNNERS_UP in the shape judge's ranking."""
+    if champion_taken(state):
+        return state["shape"]["result"]["ranking"][1:1 + RANKED_RUNNERS_UP]
     last = rounds_played(state)
     out = [(-v["eliminated_in"], aid) for aid, v in state["agents"].items()
            if v["eliminated_in"] is not None and v["eliminated_in"] >= last - 1]
@@ -771,6 +876,8 @@ def collect(state):
     judge job shows up as missing again and gets re-run."""
     d = state["dir"]
     results = []
+    if shape_open(state):
+        return collect_shape(state)
     if screen_open(state):
         return collect_screen(state)
     if synth_open(state):
@@ -858,7 +965,11 @@ def phase_jobs(state, phase):
     if phase == "spawn":
         for aid in sorted(state["agents"]):
             jobs.append({"id": aid + ".spawn", "kind": "competitor", "round": 0, "agent": aid,
-                         "outputs": [spawn_out(d, aid)]})
+                         "outputs": [spawn_out(d, aid), why_out(d, aid)]})
+    elif phase == "shape":
+        if shape_open(state):
+            jobs.append({"id": "shape.judge", "kind": "shape", "round": 0, "sample": state["shape"]["sample"],
+                         "outputs": [shape_out(d)]})
     elif phase == "final":
         fin = state.get("final")
         if state["champion"] and fin and not fin.get("result"):
@@ -1015,7 +1126,7 @@ def render_job(state, job, templates, task):
                 % os.path.join(d, "baseline.md"))
         else:
             v["baseline_note"] = "There is no earlier answer to beat. Start from the task."
-        v.update(agent=aid, out=job["outputs"][0])
+        v.update(agent=aid, out=job["outputs"][0], why_out=job["outputs"][1])
     elif kind == "attacker":
         me, opp = job["agent"], job["opponent"]
         v.update(_card_values(agents[me]["card"]))
@@ -1041,17 +1152,38 @@ def render_job(state, job, templates, task):
                  first_words_before=_words(agents[a]["solution"]),
                  second_words_before=_words(agents[b]["solution"]),
                  out=job["outputs"][0])
+    elif kind == "shape":
+        sample = job["sample"]
+        v.update(count=len(sample), job=job["id"], out=job["outputs"][0],
+                 solutions="\n".join("- %s: %s (note: %s)" % (aid, agents[aid]["solution"], why_out(d, aid))
+                                     for aid in sample))
     elif kind == "screen":
         group = job["group"]
         v.update(count=len(group), keep=SCREEN_KEEP, job=job["id"], out=job["outputs"][0],
                  solutions="\n".join("- %s: %s" % (aid, agents[aid]["solution"]) for aid in group))
     elif kind == "synth":
-        champ, last = state["champion"], rounds_played(state)
-        m = next(m for m in state["rounds"][last - 1]["matches"] if champ in (m["a"], m["b"]))
-        v.update(rounds=last, out=job["outputs"][0], champion_solution=agents[champ]["solution"],
-                 runners_up="\n".join("- %s" % agents[aid]["solution"] for aid in runners_up(state)),
-                 verdicts="\n".join("- %s" % verdict_out(d, last, m["id"], k)
-                                    for k in range(1, judges_in(bracket_n(state), last) + 1)))
+        champ = state["champion"]
+        if champion_taken(state):
+            v.update(how="%d competitors each wrote a solution to one task. A judge ranked %d of them, and the "
+                         "champion came first. The runners-up came next, but one of them may still do some "
+                         "single thing better." % (state["agents_n"], len(state["shape"]["sample"])),
+                     order="in the judge's order",
+                     verdicts="There was no bracket, so nothing attacked the champion. The judge's ranking, "
+                              "with its reason: %s" % shape_out(d))
+        else:
+            last = rounds_played(state)
+            m = next(m for m in state["rounds"][last - 1]["matches"] if champ in (m["a"], m["b"]))
+            v.update(how="%d competitors fought over one task, and one solution survived %d rounds. The "
+                         "runners-up it outlasted lost on their totals, but one of them may still do some "
+                         "single thing better." % (state["agents_n"], last),
+                     order="latest eliminated first",
+                     verdicts="The judges' verdicts on the champion's last match, with the attacks still "
+                              "standing against it:\n" + "\n".join(
+                                  "- %s" % verdict_out(d, last, m["id"], k)
+                                  for k in range(1, judges_in(bracket_n(state), last) + 1)))
+        v.update(out=job["outputs"][0], champion_solution=agents[champ]["solution"], champion_why=why_out(d, champ),
+                 runners_up="\n".join("- %s (note: %s)" % (agents[aid]["solution"], why_out(d, aid))
+                                      for aid in runners_up(state)))
     elif kind == "synthjudge":
         a, b = job["a"], job["b"]
         path = lambda label: os.path.join(d, "synth", label + ".md")
@@ -1059,7 +1191,13 @@ def render_job(state, job, templates, task):
                  first_words=_words(path(a)), second_words=_words(path(b)), job=job["id"],
                  out=job["outputs"][0])
     elif kind == "final":
-        v.update(rounds=rounds_played(state),
+        if champion_taken(state):
+            how = ("%d competitors each wrote a solution to one task, and a judge ranked one of them first of %d."
+                   % (state["agents_n"], len(state["shape"]["sample"])))
+        else:
+            how = ("%d competitors fought over one task and a single solution survived %d rounds."
+                   % (state["agents_n"], rounds_played(state)))
+        v.update(how=how,
                  x_solution=os.path.join(d, "final", "X.md"),
                  y_solution=os.path.join(d, "final", "Y.md"),
                  out=job["outputs"][0])
@@ -1100,8 +1238,8 @@ def write_prompts(state, phase):
 
 
 def next_action(state):
-    """(phase, jobs_left, jobs_total). phase is one of flags, spawn, screen, attack, defend,
-    judge, synth, synthjudge, final, collect, advance, done."""
+    """(phase, jobs_left, jobs_total). phase is one of flags, spawn, shape, decide, screen,
+    attack, defend, judge, synth, synthjudge, final, collect, advance, done."""
     # The first flag stops the run until the user says go on; after that, flags are only reported.
     if not state.get("flags_ack") and flags(state):
         return "flags", [], []
@@ -1109,6 +1247,13 @@ def next_action(state):
     left = missing_jobs(spawn)
     if left:
         return "spawn", left, spawn
+    if shape_open(state):
+        jobs = phase_jobs(state, "shape")
+        left = missing_jobs(jobs)
+        return ("shape", left, jobs) if left else ("collect", [], jobs)
+    # Converged or diverged stops the run once, until the user decides.
+    if shape_stopped(state):
+        return "decide", [], []
     if screen_open(state):
         jobs = phase_jobs(state, "screen")
         left = missing_jobs(jobs)
@@ -1152,12 +1297,13 @@ def plan_rows(n, wave=DEFAULT_WAVE):
 
 
 def plan_totals(n, wave=DEFAULT_WAVE, screen=False):
+    shape = 1 if n > 1 else 0
     groups = math.ceil(n / SCREEN_GROUP) if screen else 0
     entrants = screen_entrants(n) if screen else n
     rows = plan_rows(entrants, wave)
-    calls = n + groups + sum(r["calls"] for r in rows)
-    waves = math.ceil(n / wave) + math.ceil(groups / wave) + sum(r["waves"] for r in rows)
-    return {"agents": n, "screen_groups": groups, "entrants": entrants, "rounds": len(rows),
+    calls = n + shape + groups + sum(r["calls"] for r in rows)
+    waves = math.ceil(n / wave) + shape + math.ceil(groups / wave) + sum(r["waves"] for r in rows)
+    return {"agents": n, "shape": shape, "screen_groups": groups, "entrants": entrants, "rounds": len(rows),
             "calls": calls, "waves": waves, "rows": rows}
 
 
@@ -1284,7 +1430,8 @@ def _run_job(argv, cwd, timeout, log, live):
 def run_arena(run_dir, claude, parallel, timeout):
     """Drive the arena to DONE with one claude -p process per job. Only missing outputs are
     run, so a stopped run picks up where it was. Returns (cost, refused job ids, stand-ins,
-    stopped): stopped is True when a flag the user has not acknowledged stopped it after a phase."""
+    stopped): stopped is "flags" when a flag the user has not acknowledged stopped it after a
+    phase, "decide" when the shape check stopped it for the user, else None."""
     rules = worker_rules()
     tries = collections.Counter()
     cost, refused, stand_ins = 0.0, [], []
@@ -1293,13 +1440,13 @@ def run_arena(run_dir, claude, parallel, timeout):
         state = load_state(argparse.Namespace(dir=run_dir))
         phase, left, _ = next_action(state)
         rd = current_round(state)
-        if phase in ("done", "flags"):
-            return cost, refused, stand_ins, phase == "flags"
+        if phase in ("done", "flags", "decide"):
+            return cost, refused, stand_ins, None if phase == "done" else phase
         if phase == "collect":
             for mid, what, note in collect(state):
                 if what != "recorded":
                     print("  %s %s, judging it again. %s" % (mid, what, note))
-                elif mid in ("screen", "synth"):
+                elif mid in ("shape", "screen", "synth"):
                     print("%s: %s" % (mid, note), flush=True)
             save_state(state)
             continue
@@ -1379,6 +1526,8 @@ def cmd_plan(args):
     print("")
     print("  round  alive  matches  bye  sub-agent calls  waves")
     print("  spawn  %5d  %7s  %3s  %15d  %5d" % (n, "-", "-", n, math.ceil(n / args.wave)))
+    if t["shape"]:
+        print("  shape  %5d  %7s  %3s  %15d  %5d" % (n, "-", "-", 1, 1))
     if t["screen_groups"]:
         print("  screen %5d  %7s  %3s  %15d  %5d" % (n, "-", "-", t["screen_groups"],
                                                     math.ceil(t["screen_groups"] / args.wave)))
@@ -1388,6 +1537,9 @@ def cmd_plan(args):
     print("  total                     %15d  %5d" % (t["calls"], t["waves"]))
     print("")
     print("  alive per round: %s" % _sizes_line(t))
+    if t["shape"]:
+        print("  shape check: one judge reads %d of the %d solutions; converged or diverged stops the run"
+              " for the user" % (min(n, SHAPE_SAMPLE), n))
     if t["screen_groups"]:
         print("  screening: %d groups of at most %d, one judge each, the best %d of each go on"
               % (t["screen_groups"], SCREEN_GROUP, SCREEN_KEEP))
@@ -1476,6 +1628,39 @@ def print_flags(fl):
         print("  %-26s %s" % (jid, line))
 
 
+_DECISIONS = {"bracket": "the bracket runs", "ack": "the user said run the bracket",
+              "take": "the user took the first pick, with no bracket"}
+
+
+def shape_lines(state):
+    """What the shape judge found, for the user."""
+    sh = state["shape"]
+    res = sh["result"]
+    lines = ["shape: %s. A judge read %d of the %d solutions." % (res["shape"], len(sh["sample"]), state["agents_n"])]
+    for k, r in enumerate(res["readings"], start=1):
+        lines.append("  reading %d (%s): %s" % (k, ", ".join(r["ids"]) or "no ids", r["reading"]))
+    lines.append("  first pick: %s. %s" % (res["ranking"][0], res["reason"]))
+    if sh["decision"]:
+        lines.append("  decided: %s" % _DECISIONS[sh["decision"]])
+    return lines
+
+
+def shape_stop_lines(state):
+    """The choice the user gets when the shape check stopped the run."""
+    d, res = state["dir"], state["shape"]["result"]
+    if res["shape"] == "converged":
+        skipped = sum(r["calls"] for r in plan_rows(bracket_n(state))) + len((state.get("screen") or {}).get("groups") or [])
+        return ["The solutions agree. Tell the user and ask: take the first pick now, or run the bracket. "
+                "Launch nothing before they answer.",
+                "  take %s as the champion, with no bracket (%d sub-agent calls fewer): %s"
+                % (res["ranking"][0], skipped, _cmd(d, "shape", "--take")),
+                "  run the bracket: %s" % _cmd(d, "shape", "--ack")]
+    return ["The solutions read the task in different ways. Show the user the readings and ask which one "
+            "they meant. Launch nothing before they answer.",
+            "  one of them: stop here, and start a new run with the task made clear.",
+            "  run the bracket anyway: %s" % _cmd(d, "shape", "--ack")]
+
+
 def cmd_next(args):
     state = load_state(args)
     phase, left, jobs = next_action(state)
@@ -1485,6 +1670,9 @@ def cmd_next(args):
         print("spawn: %d competitors, then %s%d round(s)"
               % (state["agents_n"], "screening to %d, then " % bracket_n(state) if state.get("screen") else "",
                  total_rounds))
+    elif phase in ("shape", "decide"):
+        print("shape check: one judge reads %d of the %d solutions"
+              % (len(state["shape"]["sample"]), state["agents_n"]))
     elif rd:
         print("round %d of %d, %d alive" % (rd["n"], total_rounds, len(rd["alive"])))
     elif state["champion"]:
@@ -1495,6 +1683,10 @@ def cmd_next(args):
         print("Tell the user what was flagged and ask whether to go on. Launch nothing before they answer.")
         print("  go on: %s" % _cmd(state["dir"], "flags", "--ack"))
         print("  stop: leave the run as it is. %s shows this again." % _cmd(state["dir"], "next"))
+    elif phase == "decide":
+        print("STOP: shape.")
+        for line in shape_lines(state) + shape_stop_lines(state):
+            print(line)
     elif phase in PHASES:
         print("NEXT: %s. %d of %d job(s) to run." % (phase, len(left), len(jobs)))
         print("  1. %s" % _cmd(state["dir"], "prompts", phase))
@@ -1520,7 +1712,7 @@ def cmd_prompts(args):
     left = missing_jobs(jobs)
     w = state["wave"]
     rd = current_round(state)
-    where = "round 0" if args.phase in ("spawn", "screen") else ("round %d" % rd["n"] if rd else "after the bracket")
+    where = "round 0" if args.phase in ("spawn", "shape", "screen") else ("round %d" % rd["n"] if rd else "after the bracket")
     waves = [left[i:i + w] for i in range(0, len(left), w)]
     print("%s, %s: %d job(s), %d still to run, %d wave(s) of up to %d"
           % (where, args.phase, len(jobs), len(left), len(waves), w))
@@ -1581,6 +1773,36 @@ def cmd_flags(args):
     return 0
 
 
+def cmd_shape(args):
+    state = load_state(args)
+    sh = state.get("shape")
+    if not sh:
+        print("this run has no shape check: it has one agent.")
+        return 0
+    if not sh.get("result"):
+        print("the shape check has not run yet. %s" % _cmd(state["dir"], "next"))
+        return 0
+    if args.ack or args.take:
+        if sh["decision"]:
+            raise ArenaError("already decided: %s" % _DECISIONS[sh["decision"]])
+        if args.take and sh["result"]["shape"] != "converged":
+            raise ArenaError("--take is only for a converged shape. These solutions read the task in different "
+                             "ways: start a new run with the task made clear, or run the bracket with --ack")
+        if args.take:
+            take_first(state)
+        else:
+            sh["decision"] = "ack"
+        save_state(state)
+    for line in shape_lines(state):
+        print(line)
+    if shape_stopped(state):
+        for line in shape_stop_lines(state):
+            print(line)
+    else:
+        print("then: %s" % _cmd(state["dir"], "next"))
+    return 0
+
+
 def cmd_pairings(args):
     state = load_state(args)
     rd = current_round(state)
@@ -1628,7 +1850,7 @@ def cmd_collect(args):
             bad += 1
         print("  %-10s %-10s %s" % (mid, what, note))
     rd = current_round(state)
-    if rd:
+    if rd and results[0][0] != "shape":
         done = sum(1 for m in rd["matches"] if m["winner"])
         print("round %d: %d of %d match(es) recorded" % (rd["n"], done, len(rd["matches"])))
     if bad:
@@ -1669,15 +1891,20 @@ def cmd_status(args):
     state = load_state(args)
     rows = status_rows(state)
     alive = alive_ids(state)
+    sh = state.get("shape")
     if args.json:
+        shape = {"shape": (sh["result"] or {}).get("shape"), "decision": sh["decision"]} if sh else None
         print(json.dumps({"dir": state["dir"], "seed": state["seed"], "agents": state["agents_n"],
                           "alive": len(alive), "eliminated": state["agents_n"] - len(alive),
-                          "champion": state["champion"], "rounds": rows,
+                          "champion": state["champion"], "shape": shape, "rounds": rows,
                           "flags": [jid for jid, _ in flags(state)]}, indent=1))
         return 0
     print("arena %s" % state["dir"])
     print("seed %s, %d agents, waves of %d, %d distinct cards available"
           % (state["seed"], state["agents_n"], state["wave"], state["cards_available"]))
+    if sh:
+        print("shape: %s" % ("open" if not sh["result"] else "%s, %s" % (
+            sh["result"]["shape"], _DECISIONS.get(sh["decision"], "stopped until the user decides"))))
     scr = state.get("screen")
     if scr:
         print("screen: %d groups, %s" % (len(scr["groups"]), "%d went on" % bracket_n(state) if scr["result"] else "open"))
@@ -1719,7 +1946,15 @@ def winner_report(state):
         gid, res = next((g, r) for g, r in scr.items() if champ in r["ranking"])
         group = state["screen"]["groups"][int(gid[1:]) - 1]
         screen = {"group": gid, "rank": res["ranking"].index(champ) + 1, "of": len(group), "reason": res["reason"]}
-    return {"champion": champ, "card": agent["card"], "card_line": _card_line(agent["card"]), "screen": screen,
+    shape = None
+    sh = state.get("shape")
+    if sh and sh.get("result"):
+        res = sh["result"]
+        shape = {"shape": res["shape"], "readings": res["readings"], "decision": sh["decision"],
+                 "rank": res["ranking"].index(champ) + 1 if champ in res["ranking"] else None,
+                 "of": len(res["ranking"]), "reason": res["reason"]}
+    return {"champion": champ, "card": agent["card"], "card_line": _card_line(agent["card"]), "shape": shape,
+            "screen": screen,
             "solution": champion_solution(state), "rounds": rounds_played(state), "agents": state["agents_n"],
             "matches_won": sum(1 for p in path if not p["bye"]), "path": path, "attacks_survived": survived,
             "synth": (state.get("synth") or {}).get("result"), "final": (state.get("final") or {}).get("result"),
@@ -1740,8 +1975,17 @@ def cmd_winner(args):
     print("CHAMPION  %s" % rep["champion"])
     print("card      %s" % rep["card_line"])
     print("solution  %s" % rep["solution"])
-    print("rounds    %d played, %d agents in, 1 left, %d match(es) won"
-          % (rep["rounds"], rep["agents"], rep["matches_won"]))
+    sp = rep["shape"]
+    if champion_taken(state):
+        print("rounds    none: the user took the shape judge's first pick of %d, %d agents in" % (sp["of"], rep["agents"]))
+    else:
+        print("rounds    %d played, %d agents in, 1 left, %d match(es) won"
+              % (rep["rounds"], rep["agents"], rep["matches_won"]))
+    if sp:
+        print("  shape    %s, %d reading(s), %s. %s"
+              % (sp["shape"], len(sp["readings"]),
+                 "ranked %d of %d" % (sp["rank"], sp["of"]) if sp["rank"] else "not in the judge's sample",
+                 sp["reason"]))
     if rep["screen"]:
         sc = rep["screen"]
         print("  screen   ranked %d of %d in its group. %s" % (sc["rank"], sc["of"], sc["reason"]))
@@ -1797,8 +2041,11 @@ def cmd_run(args):
     except KeyboardInterrupt:
         print("stopped. %s continues where it stopped." % _cmd(state["dir"], "run"))
         return 130
-    if stopped:
+    state = load_state(args)
+    if stopped == "flags":
         print("STOPPED for flags. Sub-agent cost so far about $%.2f at API prices." % cost)
+    elif stopped == "decide":
+        print("STOPPED for the shape check. Sub-agent cost so far about $%.2f at API prices." % cost)
     else:
         print("DONE. Sub-agent cost about $%.2f at API prices." % cost)
     if stand_ins:
@@ -1806,11 +2053,16 @@ def cmd_run(args):
     if refused:
         print("%d job(s) were refused a tool call, for example a write outside the run folder. Logs: %s. %s"
               % (len(refused), os.path.join(state["dir"], "logs"), ", ".join(refused)))
-    if stopped:
+    if stopped == "flags":
         print_flags(flags(state))
         print("Ask the user whether to go on. Yes: %s, then %s again."
               % (_cmd(state["dir"], "flags", "--ack"), _cmd(state["dir"], "run")))
         return 3
+    if stopped == "decide":
+        for line in shape_lines(state) + shape_stop_lines(state):
+            print(line)
+        print("After the user decides, run %s again." % _cmd(state["dir"], "run"))
+        return 4
     print("next: %s" % _cmd(state["dir"], "winner"))
     return 0
 
@@ -1866,6 +2118,12 @@ def build_parser():
     s = sub.add_parser("flags", parents=[common], help="jobs that saw text trying to direct them")
     s.add_argument("--ack", action="store_true", help="the user said go on: do not stop for flags again")
     s.set_defaults(func=cmd_flags)
+
+    s = sub.add_parser("shape", parents=[common], help="what the shape judge found, and the user's decision")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--ack", action="store_true", help="the user said run the bracket")
+    g.add_argument("--take", action="store_true", help="converged: the judge's first pick is the champion, no bracket")
+    s.set_defaults(func=cmd_shape)
 
     s = sub.add_parser("pairings", parents=[common], help="this round's matches, including the bye")
     s.add_argument("--json", action="store_true")

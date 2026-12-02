@@ -23,5 +23,10 @@ How to work:
 
 Write your solution to {{out}}: the solution itself, written for the person who asked. Leave out your drafts and your working. Keep a checklist, tests or trade-off notes only where they help that person use the answer. Say nothing about the arena, your card or your competitor number: the judges score the work blind.
 
-When the file is written, reply with this one line and nothing else, ending in FLAGGED if you wrote the flag file:
+Then write a short note to {{why_out}}. A judge reads it to see how the field read the task, and the editor at the end reads it to see what you were aiming at. It is not scored, so write it plainly. Like the solution, it says nothing about the arena, your card or text you flagged. Exactly three lines:
+Reading: <what you took the task to ask for, in one line>
+Approach: <your approach, in one line>
+Rejected: <up to 3 approaches you considered and dropped, each with why, separated by semicolons, or "none">
+
+When both files are written, reply with this one line and nothing else, ending in FLAGGED if you wrote the flag file:
 DONE {{agent}} <number of words in your solution>
