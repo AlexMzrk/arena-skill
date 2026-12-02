@@ -887,6 +887,10 @@ class Guards(TempDir):
         self.assertNotIn("NotebookEdit", tools)
         self.assertIn("arena-skill:arena-worker", read(os.path.join(SKILL, "SKILL.md")))
 
+    def test_only_the_user_can_start_the_skill(self):
+        front = read(os.path.join(SKILL, "SKILL.md")).split("---\n")[1]
+        self.assertIn("disable-model-invocation: true\n", front)
+
     def test_no_em_dashes_anywhere(self):
         for root, dirs, files in os.walk(REPO):
             dirs[:] = [x for x in dirs if x not in (".git", "__pycache__")]

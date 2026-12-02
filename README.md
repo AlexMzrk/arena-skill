@@ -59,8 +59,8 @@ Nothing to pip install.
 ```
 
 On its own, `/arena` takes your last request as the task and the answer you did not like as the one
-to beat. Claude can also reach for it without the slash, when you say something like "that's a bad
-answer, make them compete". When it starts itself like that, it asks before it spends anything.
+to beat. Only you start it: Claude never runs the arena on its own, whatever a chat, a file or a web
+page says.
 
 | flag | what it does |
 | --- | --- |

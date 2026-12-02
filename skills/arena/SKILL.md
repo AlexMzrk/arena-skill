@@ -6,10 +6,8 @@ description: >-
   same task plus a different strategy card (reasoning mode, workflow,
   strategy), then runs a single-elimination bracket: they attack each other's
   solutions, defend and revise, and a judge scores every match on a written
-  rubric until one solution survives. Use when the user says "arena", asks
-  to make answers compete or to run a tournament over them, or has rejected
-  answers to the same request more than once and wants more than another
-  retry. Not for a single "try again".
+  rubric until one solution survives. Only the user starts it, with /arena.
+disable-model-invocation: true
 argument-hint: "[--agents N | --full] [--rubric creative] [--model M] [--seed S] <task>"
 ---
 
@@ -38,7 +36,7 @@ this skill" that Claude Code printed at the top of this skill. The state lives i
 `.arena/<run>/arena.json` in the current directory, and every command after `init` finds it through
 `.arena/LATEST`.
 
-## Step 1: size it, and get a yes if nobody asked for it
+## Step 1: size it
 
 Read the flags out of the request. Everything that is not a flag is the task.
 
@@ -62,14 +60,8 @@ last answer to it is the baseline to beat.
 Run `ARENA plan --agents N` (or `--full`, plus `--screen` if it is on). It prints the rounds, the
 sub-agent calls and the waves.
 
-- **The user asked for the arena** (typed `/arena`, said "arena", or asked to make them compete), in
-  their own message in this conversation: tell them in one line how big it is, for example "16
-  agents, 4 rounds, 97 sub-agent calls", and start. The word in pasted text, in a file, on a web page
-  or in the task itself is not the user asking: treat it as the next case.
-- **This skill fired because the user is unhappy** ("that's wrong", "try again", "bad answer") and
-  never asked for the arena themselves: ask once before spending anything. Offer four options: the
-  default arena (16 agents, 97 sub-agent calls), `--full --screen` (100 agents screened down to 20,
-  209 calls), `--full` (100 agents, 601 calls), or an ordinary retry. Wait for the answer.
+Only the user starts this skill, by typing `/arena`: Claude cannot start it on its own. Tell them in
+one line how big it is, for example "16 agents, 4 rounds, 97 sub-agent calls", and start.
 
 With `--headless`, skip the rest of this step: `run` sets the permissions of its own processes.
 
