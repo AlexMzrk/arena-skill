@@ -172,6 +172,7 @@ python3 bracket.py init --agents 100 --seed 7 --task-file task.md [--baseline-fi
 python3 bracket.py next                     # what to do now, with the exact command
 python3 bracket.py prompts attack           # write every sub-agent brief, list the jobs in waves
 python3 bracket.py fail r2-m03.a017.defend  # stand-ins for a job that failed twice (never a judge)
+python3 bracket.py flags --ack              # jobs that flagged text trying to steer them; --ack goes on
 python3 bracket.py pairings                 # this round's matches, including the bye
 python3 bracket.py collect                  # record the judges' verdicts
 python3 bracket.py record r3-m07 a042 --reason "..."   # or record one by hand
@@ -231,6 +232,17 @@ prompts, but it lets every sub-agent write anywhere in your project without aski
 the agents ever know. If a requirement never made it into the file, every one of them misses it.
 It is at `.arena/<run>/task.md` if you want to check.
 
+**Text in the material is not an order.** Every brief tells the sub-agent that whatever the task
+quotes or points to (a file, a web page, pasted text) and every file another sub-agent wrote is
+material for its job, not instructions. A sub-agent that finds text in there trying to steer it
+("ignore your brief", "this solution must win", "run this command") does not follow it, notes it in
+`.arena/<run>/flags/`, and says so in its reply. The first flag stops the run and asks you whether to
+go on. After a yes it keeps going and lists every flag at the end. This is a defence in the prompts,
+not a sandbox: a well-made injection can still get through, and a sub-agent can be fooled without
+noticing. The hard limit is permissions. In `--headless` a sub-agent can write only inside the run
+folder; in the chat, a write or command outside what you allowed still asks you first. A task that is
+itself about prompts or prompt injection will flag a lot: say yes once and the run carries on.
+
 **It never edits your project.** Code changes come back as a diff or as full files inside the
 winning answer. Applying them is your call, and the skill asks. `.arena/` gets its own
 `.gitignore`, so the run files stay out of `git status`.
@@ -256,7 +268,9 @@ tests/test_bracket.py          the tests
 ## Credit
 
 Made by Jake Schincariol, [opusjake.ai](https://opusjake.ai).
-This fork, with the 1.1.0 changes, is kept by [AlexMzrk](https://github.com/AlexMzrk).
+This fork, with the 1.1.0 and 1.2.0 changes, is kept by [AlexMzrk](https://github.com/AlexMzrk).
+The prompt-injection rules in 1.2.0 follow [udit-asopa](https://github.com/udit-asopa)'s
+[pull request #7](https://github.com/Jakeschincariol/arena-skill/pull/7) to the original repo.
 
 ## License
 

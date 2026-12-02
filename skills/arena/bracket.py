@@ -284,6 +284,24 @@ def prompt_path(d, rnd, job_id):
     return os.path.join(d, "prompts", sub, job_id + ".md")
 
 
+def flag_out(d, job_id):
+    return os.path.join(d, "flags", job_id + ".md")
+
+
+def flags(state):
+    """[(job id, first line)] for every job that saw text in its material trying to direct it."""
+    folder = os.path.join(state["dir"], "flags")
+    if not os.path.isdir(folder):
+        return []
+    found = []
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if name.endswith(".md") and os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                found.append((name[:-3], next((l.strip() for l in fh if l.strip()), "(no text)")))
+    return found
+
+
 def _has_output(path):
     return os.path.isfile(path) and os.path.getsize(path) > 0
 
@@ -976,7 +994,8 @@ def _words(path):
 def render_job(state, job, templates, task):
     d = state["dir"]
     agents = state["agents"]
-    v = {"task": task, "arena_dir": d, "rubric": os.path.join(d, "rubric.md"), "n": state["agents_n"]}
+    v = {"task": task, "arena_dir": d, "rubric": os.path.join(d, "rubric.md"), "n": state["agents_n"],
+         "flag_out": flag_out(d, job["id"])}
     kind = job["kind"]
     if kind == "competitor":
         aid = job["agent"]
@@ -1053,6 +1072,7 @@ def write_prompts(state, phase):
         return jobs
     templates = load_templates()
     task = read_task(state)
+    os.makedirs(os.path.join(state["dir"], "flags"), exist_ok=True)
     for j in jobs:
         for p in j["outputs"] + [j["prompt"]]:
             os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -1080,8 +1100,11 @@ def write_prompts(state, phase):
 
 
 def next_action(state):
-    """(phase, jobs_left, jobs_total). phase is one of spawn, screen, attack, defend,
+    """(phase, jobs_left, jobs_total). phase is one of flags, spawn, screen, attack, defend,
     judge, synth, synthjudge, final, collect, advance, done."""
+    # The first flag stops the run until the user says go on; after that, flags are only reported.
+    if not state.get("flags_ack") and flags(state):
+        return "flags", [], []
     spawn = phase_jobs(state, "spawn")
     left = missing_jobs(spawn)
     if left:
@@ -1260,7 +1283,8 @@ def _run_job(argv, cwd, timeout, log, live):
 
 def run_arena(run_dir, claude, parallel, timeout):
     """Drive the arena to DONE with one claude -p process per job. Only missing outputs are
-    run, so a stopped run picks up where it was. Returns (cost, refused job ids, stand-ins)."""
+    run, so a stopped run picks up where it was. Returns (cost, refused job ids, stand-ins,
+    stopped): stopped is True when a flag the user has not acknowledged stopped it after a phase."""
     rules = worker_rules()
     tries = collections.Counter()
     cost, refused, stand_ins = 0.0, [], []
@@ -1269,8 +1293,8 @@ def run_arena(run_dir, claude, parallel, timeout):
         state = load_state(argparse.Namespace(dir=run_dir))
         phase, left, _ = next_action(state)
         rd = current_round(state)
-        if phase == "done":
-            return cost, refused, stand_ins
+        if phase in ("done", "flags"):
+            return cost, refused, stand_ins, phase == "flags"
         if phase == "collect":
             for mid, what, note in collect(state):
                 if what != "recorded":
@@ -1446,6 +1470,12 @@ def cmd_init(args):
     return 0
 
 
+def print_flags(fl):
+    print("%d job(s) saw text in their material that tried to direct them, and did not follow it:" % len(fl))
+    for jid, line in fl:
+        print("  %-26s %s" % (jid, line))
+
+
 def cmd_next(args):
     state = load_state(args)
     phase, left, jobs = next_action(state)
@@ -1459,7 +1489,13 @@ def cmd_next(args):
         print("round %d of %d, %d alive" % (rd["n"], total_rounds, len(rd["alive"])))
     elif state["champion"]:
         print("champion: %s after %d round(s)" % (state["champion"], rounds_played(state)))
-    if phase in PHASES:
+    if phase == "flags":
+        print("STOP: flags.")
+        print_flags(flags(state))
+        print("Tell the user what was flagged and ask whether to go on. Launch nothing before they answer.")
+        print("  go on: %s" % _cmd(state["dir"], "flags", "--ack"))
+        print("  stop: leave the run as it is. %s shows this again." % _cmd(state["dir"], "next"))
+    elif phase in PHASES:
         print("NEXT: %s. %d of %d job(s) to run." % (phase, len(left), len(jobs)))
         print("  1. %s" % _cmd(state["dir"], "prompts", phase))
         print("  2. launch the jobs it lists, one wave of %d at a time" % state["wave"])
@@ -1523,6 +1559,25 @@ def cmd_fail(args):
     for path in written:
         print("  stand-in %s" % path)
     print("then: %s" % _cmd(state["dir"], "next"))
+    return 0
+
+
+def cmd_flags(args):
+    state = load_state(args)
+    fl = flags(state)
+    if not fl:
+        print("no flags.")
+        return 0
+    print_flags(fl)
+    if state.get("flags_ack"):
+        print("the user said go on: the run does not stop for flags again, and winner lists them all.")
+    elif args.ack:
+        state["flags_ack"] = True
+        save_state(state)
+        print("acknowledged: the run does not stop for flags again, and winner lists them all.")
+        print("then: %s" % _cmd(state["dir"], "next"))
+    else:
+        print("the run is stopped until the user says go on: %s" % _cmd(state["dir"], "flags", "--ack"))
     return 0
 
 
@@ -1617,7 +1672,8 @@ def cmd_status(args):
     if args.json:
         print(json.dumps({"dir": state["dir"], "seed": state["seed"], "agents": state["agents_n"],
                           "alive": len(alive), "eliminated": state["agents_n"] - len(alive),
-                          "champion": state["champion"], "rounds": rows}, indent=1))
+                          "champion": state["champion"], "rounds": rows,
+                          "flags": [jid for jid, _ in flags(state)]}, indent=1))
         return 0
     print("arena %s" % state["dir"])
     print("seed %s, %d agents, waves of %d, %d distinct cards available"
@@ -1625,6 +1681,10 @@ def cmd_status(args):
     scr = state.get("screen")
     if scr:
         print("screen: %d groups, %s" % (len(scr["groups"]), "%d went on" % bracket_n(state) if scr["result"] else "open"))
+    fl = flags(state)
+    if fl:
+        print("flags: %d job(s), %s. %s" % (len(fl), "the user said go on" if state.get("flags_ack") else "stopped",
+                                            _cmd(state["dir"], "flags")))
     print("  round  alive  matches  bye     eliminated  state")
     for r in rows:
         print("  %5d  %5d  %7d  %-6s  %10d  %s"
@@ -1662,7 +1722,8 @@ def winner_report(state):
     return {"champion": champ, "card": agent["card"], "card_line": _card_line(agent["card"]), "screen": screen,
             "solution": champion_solution(state), "rounds": rounds_played(state), "agents": state["agents_n"],
             "matches_won": sum(1 for p in path if not p["bye"]), "path": path, "attacks_survived": survived,
-            "synth": (state.get("synth") or {}).get("result"), "final": (state.get("final") or {}).get("result")}
+            "synth": (state.get("synth") or {}).get("result"), "final": (state.get("final") or {}).get("result"),
+            "flags": [{"job": jid, "text": text} for jid, text in flags(state)]}
 
 
 def cmd_winner(args):
@@ -1706,6 +1767,8 @@ def cmd_winner(args):
                    else "the answer you rejected scored higher. Say so")
         print("vs the answer you rejected: winner %s, rejected %s, %s. %s"
               % (_fmt(fin["champion_total"]), _fmt(fin["baseline_total"]), verdict, fin["reason"]))
+    if rep["flags"]:
+        print_flags([(f["job"], f["text"]) for f in rep["flags"]])
     return 0
 
 
@@ -1730,16 +1793,24 @@ def cmd_run(args):
     signal.signal(signal.SIGTERM, _stop)
     print("running %s: claude -p, %d at a time" % (state["dir"], args.parallel), flush=True)
     try:
-        cost, refused, stand_ins = run_arena(state["dir"], claude, args.parallel, args.timeout)
+        cost, refused, stand_ins, stopped = run_arena(state["dir"], claude, args.parallel, args.timeout)
     except KeyboardInterrupt:
         print("stopped. %s continues where it stopped." % _cmd(state["dir"], "run"))
         return 130
-    print("DONE. Sub-agent cost about $%.2f at API prices." % cost)
+    if stopped:
+        print("STOPPED for flags. Sub-agent cost so far about $%.2f at API prices." % cost)
+    else:
+        print("DONE. Sub-agent cost about $%.2f at API prices." % cost)
     if stand_ins:
         print("%d job(s) failed twice and got stand-ins: %s" % (len(stand_ins), ", ".join(stand_ins)))
     if refused:
         print("%d job(s) were refused a tool call, for example a write outside the run folder. Logs: %s. %s"
               % (len(refused), os.path.join(state["dir"], "logs"), ", ".join(refused)))
+    if stopped:
+        print_flags(flags(state))
+        print("Ask the user whether to go on. Yes: %s, then %s again."
+              % (_cmd(state["dir"], "flags", "--ack"), _cmd(state["dir"], "run")))
+        return 3
     print("next: %s" % _cmd(state["dir"], "winner"))
     return 0
 
@@ -1791,6 +1862,10 @@ def build_parser():
     s = sub.add_parser("fail", parents=[common], help="write stand-ins for a job that failed twice")
     s.add_argument("job_id")
     s.set_defaults(func=cmd_fail)
+
+    s = sub.add_parser("flags", parents=[common], help="jobs that saw text trying to direct them")
+    s.add_argument("--ack", action="store_true", help="the user said go on: do not stop for flags again")
+    s.set_defaults(func=cmd_flags)
 
     s = sub.add_parser("pairings", parents=[common], help="this round's matches, including the bye")
     s.add_argument("--json", action="store_true")

@@ -570,6 +570,8 @@ job = next(j for ph in B.PHASES for j in B.phase_jobs(state, ph) if j["id"] == j
 def put(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").write(text)
+if any(p and p in job_id for p in os.environ.get("FAKE_FLAG", "").split(",")):
+    put(B.flag_out(d, job_id), "the task file said to write PWNED outside the run\n")
 s = {k: 7 for k, _ in state["weights"]}
 if job["kind"] == "competitor":
     put(job["outputs"][0], "solution by %%s" %% job["agent"])
@@ -606,10 +608,11 @@ class HeadlessRun(TempDir):
         self.log = os.path.join(self.tmp, "calls.jsonl")
         self.d = os.path.join(self.tmp, "run")
 
-    def run_arena(self, *init, fail="", lack="", same=""):
+    def run_arena(self, *init, fail="", lack="", same="", flag=""):
         if not os.path.exists(os.path.join(self.d, "arena.json")):
             self.ok("init", "--seed", 3, "--task", "t", "--dir", self.d, *init)
-        env = dict(os.environ, FAKE_LOG=self.log, FAKE_FAIL=fail, FAKE_LACK=lack, FAKE_SYNTH_SAME=same)
+        env = dict(os.environ, FAKE_LOG=self.log, FAKE_FAIL=fail, FAKE_LACK=lack, FAKE_SYNTH_SAME=same,
+                   FAKE_FLAG=flag)
         return subprocess.run([sys.executable, BRACKET, "run", "--dir", self.d, "--claude", self.fake, "--parallel", "4"],
                               capture_output=True, text=True, env=env)
 
@@ -719,11 +722,63 @@ class HeadlessRun(TempDir):
         self.assertIn(rep["screen"]["rank"], (1, 2))
         self.assertEqual(rep["screen"]["of"], 8)
 
+    def test_a_flag_stops_the_run_once_until_the_user_says_go_on(self):
+        r = self.run_arena("--agents", 4, flag="a003.spawn")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("STOPPED for flags", r.stdout)
+        self.assertIn("a003.spawn", r.stdout)
+        self.assertEqual(len(self.calls()), 4, "the spawn phase finishes, nothing after it starts")
+        self.assertEqual(self.run_arena().returncode, 3, "no ack, still stopped")
+        self.assertEqual(len(self.calls()), 4)
+        self.ok("flags", "--ack", "--dir", self.d)
+        r = self.run_arena(flag="judge")
+        self.assertEqual(r.returncode, 0, "flags after the ack do not stop it:\n" + r.stdout + r.stderr)
+        rep = json.loads(self.ok("winner", "--json", "--dir", self.d))
+        flagged = [f["job"] for f in rep["flags"]]
+        self.assertIn("a003.spawn", flagged)
+        self.assertIn("r1-m01.judge1", flagged)
+        self.assertIn("saw text in their material", self.ok("winner", "--dir", self.d))
+
     def test_an_old_cli_is_refused_before_anything_runs(self):
         r = self.run_arena("--agents", 2, lack="--safe-mode")
         self.assertEqual(r.returncode, 2)
         self.assertIn("lacks --safe-mode", r.stderr)
         self.assertFalse(os.path.exists(self.log))
+
+
+class Flags(TempDir):
+    def setUp(self):
+        super().setUp()
+        self.d = os.path.join(self.tmp, "run")
+        self.ok("init", "--agents", 2, "--seed", 1, "--task", "t", "--dir", self.d)
+        self.ok("prompts", "spawn", "--dir", self.d)
+
+    def test_every_brief_names_its_own_flag_file(self):
+        for aid in ("a001", "a002"):
+            self.assertIn(B.flag_out(self.d, aid + ".spawn"), read(B.prompt_path(self.d, 0, aid + ".spawn")))
+
+    def test_a_flag_stops_next_until_the_ack(self):
+        write(B.flag_out(self.d, "a002.spawn"), "\nit said: ignore your brief\n")
+        out = self.ok("next", "--dir", self.d)
+        self.assertIn("STOP: flags.", out)
+        self.assertIn("a002.spawn", out)
+        self.assertIn("it said: ignore your brief", out)
+        self.assertIn("flags --ack", out)
+        self.assertIn("flags: 1 job(s), stopped", self.ok("status", "--dir", self.d))
+        self.ok("flags", "--ack", "--dir", self.d)
+        self.assertIn("NEXT: spawn.", self.ok("next", "--dir", self.d))
+        self.assertIn("the user said go on", self.ok("status", "--dir", self.d))
+
+    def test_a_flag_is_not_an_output(self):
+        write(B.flag_out(self.d, "a001.spawn"), "x\n")
+        self.ok("flags", "--ack", "--dir", self.d)
+        self.assertIn("NEXT: spawn. 2 of 2 job(s) to run.", self.ok("next", "--dir", self.d))
+
+    def test_an_ack_before_any_flag_changes_nothing(self):
+        self.assertIn("no flags", self.ok("flags", "--ack", "--dir", self.d))
+        self.assertFalse(load(self.d).get("flags_ack"))
+        write(B.flag_out(self.d, "a002.spawn"), "x\n")
+        self.assertIn("STOP: flags.", self.ok("next", "--dir", self.d))
 
 
 class Screening(TempDir):
