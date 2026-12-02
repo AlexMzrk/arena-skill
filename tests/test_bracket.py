@@ -815,6 +815,38 @@ class HeadlessRun(TempDir):
         self.assertEqual(len(self.calls()), B.plan_totals(4)["calls"])
         self.assertTrue(load(self.d)["champion"])
 
+    def test_pick_mode_ranks_once_and_reaches_done(self):
+        r = self.run_arena("--pick", "--synth")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = load(self.d)
+        ranking = state["shape"]["result"]["ranking"]
+        self.assertEqual((state["champion"], state["rounds"], state["shape"]["decision"]), (ranking[0], [], "pick"))
+        jobs = [c["job"] for c in self.calls()]
+        self.assertEqual(len(jobs), 6 + 1 + 1 + 3, "6 agents and the shape judge, then the edit and its 3 judges")
+        self.assertEqual(B.runners_up(state), ranking[1:4])
+        brief = read(B.prompt_path(self.d, None, "synth.merge"))
+        for aid in ranking[1:4]:
+            self.assertIn("- %s (note: %s)" % (B.spawn_out(self.d, aid), B.why_out(self.d, aid)), brief)
+        self.assertIn("rounds    none: pick mode took the shape judge's first pick of 6",
+                      self.ok("winner", "--dir", self.d))
+
+    def test_pick_mode_goes_on_when_converged(self):
+        r = self.run_arena("--pick", "--agents", 4, shape="converged")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.calls()), 4 + 1)
+
+    def test_pick_mode_stops_when_diverged(self):
+        r = self.run_arena("--pick", "--agents", 4, shape="diverged")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("go on with the first pick anyway", r.stdout)
+        self.assertNotIn("run the bracket", r.stdout)
+        self.ok("shape", "--ack", "--dir", self.d)
+        r = self.run_arena()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = load(self.d)
+        self.assertEqual(state["champion"], state["shape"]["result"]["ranking"][0])
+        self.assertEqual(len(self.calls()), 4 + 1)
+
     def test_an_old_cli_is_refused_before_anything_runs(self):
         r = self.run_arena("--agents", 2, lack="--safe-mode")
         self.assertEqual(r.returncode, 2)
@@ -1015,6 +1047,34 @@ class ShapeCheck(TempDir):
         r = cli("fail", "shape.judge", "--dir", d)
         self.assertEqual(r.returncode, 2)
         self.assertIn("fresh run", r.stderr)
+
+
+class PickMode(TempDir):
+    """--pick: no bracket, the shape judge's first pick is the champion."""
+
+    def test_plan_and_flag_conflicts(self):
+        t = B.plan_totals(6, pick=True)
+        self.assertEqual((t["rounds"], t["calls"], t["waves"]), (0, 7, 2))
+        out = self.ok("plan", "--pick")
+        self.assertIn("6 agents, pick mode: no bracket", out)
+        self.assertIn("plus 4 calls with --synth", out)
+        self.assertEqual(json.loads(self.ok("plan", "--pick", "--agents", 10, "--json"))["calls"], 11)
+        for bad in (("--agents", 11), ("--agents", 1), ("--full",), ("--quick",), ("--screen", "--agents", 8)):
+            r = cli("plan", "--pick", *bad)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("--pick", r.stderr)
+        x = os.path.join(self.tmp, "x")
+        self.assertEqual(cli("init", "--pick", "--screen", "--agents", 8, "--task", "t", "--dir", x).returncode, 2)
+        self.assertFalse(os.path.exists(x))
+
+    def test_init_defaults_to_6_and_opens_no_round(self):
+        d = os.path.join(self.tmp, "run")
+        out = self.ok("init", "--pick", "--synth", "--task", "t", "--dir", d)
+        self.assertIn("No bracket: the shape judge's first pick is the champion. 11 sub-agent calls", out)
+        state = load(d)
+        self.assertEqual((state["agents_n"], state["rounds"], state["pick"]), (6, [], True))
+        self.assertEqual(sorted(state["shape"]["sample"]), B.agent_ids(6))
+        self.assertIn("spawn: 6 competitors, then the shape judge picks one", self.ok("next", "--dir", d))
 
 
 class Guards(TempDir):

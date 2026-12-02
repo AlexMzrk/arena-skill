@@ -56,6 +56,7 @@ Nothing to pip install.
 /arena --rubric creative write the headline for our pricing page
 /arena --agents 32 fix the flaky test in tests/test_api.py
 /arena --seed 7 plan my launch week, I have 6 hours a day
+/arena --pick write the release note for version 2.4
 ```
 
 On its own, `/arena` takes your last request as the task and the answer you did not like as the one
@@ -74,6 +75,7 @@ page says.
 | `--wave W` | Sub-agents per wave. Default 10. Only raise it if you raised Claude Code's limit. |
 | `--headless` | Run the tournament outside the chat, one `claude -p` process per job. See below. |
 | `--screen` | After the spawn, one judge per group of 10 keeps the best 2. 100 agents for a third of the calls. |
+| `--pick` | No bracket: 6 competitors (2 to 10 with `--agents`), one judge ranks them, and its first pick wins. 7 calls. |
 | `--synth` | After the bracket, borrow what the runners-up did better. Kept only if blind judges prefer it. |
 
 ## How it works
@@ -94,7 +96,9 @@ page says.
    the same way, the bracket runs. If they all reach about the same answer, the run stops and asks
    you: take the judge's first pick now and skip the bracket, or run it anyway. If they read the
    task in different ways, it stops and shows you the readings, so you can say which one you meant
-   before the bracket compares answers to different questions. One call.
+   before the bracket compares answers to different questions. One call. With `--pick` there is no
+   bracket at all: the judge reads every solution, and its first pick is the champion unless the
+   field read the task in different ways.
 3. **Attack.** Solutions are paired, and the pairing avoids putting two agents with the same
    reasoning mode against each other. Each side attacks the other's solution through its own card:
    what is wrong, what requirement it missed, the exact input that breaks it. Up to 7 attacks,
@@ -165,6 +169,10 @@ Most of the bill was round 1, full matches between weak solutions; the screen ke
 100 different cards for a third of the price. The trade: 80 solutions leave on one judge's ranking
 instead of a match, which is why each group keeps two, not one.
 
+`--pick` skips the bracket: 6 agents and the shape judge make 7 calls, 11 with `--synth`. It also
+skips the attacks and the defenses, which is where the bracket makes solutions better, so it is the
+cheap everyday mode, not a stand-in for the bracket.
+
 Add one call when there is a rejected answer to beat. When the shape check finds that the solutions
 agree and you take its first pick, the bracket is skipped: 16 agents then cost 17 calls. Every call
 reads the task and one or two solutions, so the bill grows with the size of the task. The default
@@ -178,7 +186,7 @@ competitors on a cheaper model and keeps the strongest one for the verdicts. The
 
 ```bash
 python3 bracket.py plan --agents 100        # rounds, calls, waves. Writes nothing
-python3 bracket.py init --agents 100 --seed 7 --task-file task.md [--baseline-file old.md] [--rubric creative] [--model M] [--judge-model M]
+python3 bracket.py init --agents 100 --seed 7 --task-file task.md [--baseline-file old.md] [--rubric creative] [--model M] [--judge-model M] [--pick]
 python3 bracket.py next                     # what to do now, with the exact command
 python3 bracket.py prompts attack           # write every sub-agent brief, list the jobs in waves
 python3 bracket.py fail r2-m03.a017.defend  # stand-ins for a job that failed twice (never a judge)
@@ -259,9 +267,10 @@ winning answer. Applying them is your call, and the skill asks. `.arena/` gets i
 `.gitignore`, so the run files stay out of `git status`.
 
 **The shape check is one judge's view of at most 10 solutions.** A wrong "converged" or a weak first
-pick costs quality, which is why the run stops and asks instead of deciding for you. Saying "run the
-bracket" always runs the full bracket. The notes the competitors write go to that judge and to the
-synthesis editor only: the bracket's judges never see them.
+pick costs quality, which is why a bracket run stops and asks instead of deciding for you, and why
+`--pick` is for everyday tasks. Saying "run the bracket" always runs the full bracket. The notes the
+competitors write go to that judge and to the synthesis editor only: the bracket's judges never see
+them.
 
 **The same seed gives the same cards and the same bracket.** Not the same answers. The model is not
 deterministic.

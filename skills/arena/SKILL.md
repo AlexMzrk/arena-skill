@@ -8,7 +8,7 @@ description: >-
   solutions, defend and revise, and a judge scores every match on a written
   rubric until one solution survives. Only the user starts it, with /arena.
 disable-model-invocation: true
-argument-hint: "[--agents N | --full] [--rubric creative] [--model M] [--seed S] <task>"
+argument-hint: "[--agents N | --full | --pick] [--rubric creative] [--model M] [--seed S] <task>"
 ---
 
 # arena
@@ -52,16 +52,18 @@ Read the flags out of the request. Everything that is not a flag is the task.
 | `--wave W` | Sub-agents per wave. Default 10. Only raise it if the user raised Claude Code's limit. |
 | `--headless` | Run the tournament outside the chat with `ARENA run`, one `claude -p` process per job. See step 4. |
 | `--screen` | After the spawn, one judge per group of up to 10 keeps the best 2 for the bracket. 100 agents: 210 calls instead of 602. Needs more than 10 agents. |
+| `--pick` | No bracket: 2 to 10 competitors (default 6), one judge reads and ranks them all, and its first pick is the champion. 6 agents: 7 calls. Not with `--full`, `--quick` or `--screen`. |
 | `--synth` | After the bracket, an editor improves the champion with what the runners-up did better, and 3 blind judges keep the better version. 4 more calls. |
 
 No task text at all means: the task is the user's most recent request in this conversation, and your
 last answer to it is the baseline to beat.
 
-Run `ARENA plan --agents N` (or `--full`, plus `--screen` if it is on). It prints the rounds, the
-sub-agent calls and the waves.
+Run `ARENA plan --agents N` (or `--full` or `--pick`, plus `--screen` if it is on). It prints the
+rounds, the sub-agent calls and the waves.
 
 Only the user starts this skill, by typing `/arena`: Claude cannot start it on its own. Tell them in
-one line how big it is, for example "16 agents, 4 rounds, 98 sub-agent calls", and start.
+one line how big it is, for example "16 agents, 4 rounds, 98 sub-agent calls" or "6 agents, pick
+mode, 7 sub-agent calls", and start.
 
 With `--headless`, skip the rest of this step: `run` sets the permissions of its own processes.
 
@@ -114,14 +116,14 @@ tends to average out exactly the distinctiveness that rubric rewards.
 ## Step 3: init
 
 ```bash
-ARENA init --agents N --seed S --task-file .arena/task.md --baseline-file .arena/baseline.md --rubric creative --model M --judge-model M --screen --synth --wave W
+ARENA init --agents N --seed S --task-file .arena/task.md --baseline-file .arena/baseline.md --rubric creative --model M --judge-model M --screen --synth --pick --wave W
 ```
 
 Leave out `--baseline-file` when there is nothing to beat, `--rubric` for the default rubric,
-`--model` and `--judge-model` unless the user gave them, `--screen` and `--synth` unless they are
-on, `--wave` unless the user set it, and `--seed` to get a random one. `init` copies the task into
-the run folder, deals every competitor a different strategy card with no repeats, pairs round 1,
-and writes `arena.json`.
+`--model` and `--judge-model` unless the user gave them, `--screen`, `--synth` and `--pick` unless
+they are on, `--wave` unless the user set it, and `--seed` to get a random one. `init` copies the
+task into the run folder, deals every competitor a different strategy card with no repeats, pairs
+round 1 (not with `--pick`), and writes `arena.json`.
 
 ## Step 4: the loop
 
@@ -189,6 +191,9 @@ way ("varied"), the run goes on. Two shapes stop the run once: `next` prints STO
   one of them, stop there and start a new run with the task made clear. To run the bracket anyway:
   `ARENA shape --ack`.
 
+With `--pick` there is no bracket: the first pick is the champion as soon as the shape is in, with
+no stop. Only diverged stops, as above, and `ARENA shape --ack` then goes on with the first pick.
+
 Only the user decides. Never run `shape --take` or `shape --ack` before they answer.
 
 The order `next` takes you through:
@@ -197,7 +202,8 @@ The order `next` takes you through:
   how it read the task.
 - **shape**, once, from 2 agents up: one judge reads up to 10 solutions and their notes, says
   whether they agree, and ranks them. Then `ARENA collect`. Converged or diverged stops here, see
-  "The shape check" above.
+  "The shape check" above. With `--pick`, its first pick is the champion, and `next` goes on to
+  synth, final or DONE.
 - **screen**, once, only with `--screen`: one judge per group of up to 10 ranks the group, and the
   best 2 of each group go on. The rest are out. Then `ARENA collect`, which also opens round 1.
 - then every round: **attack** (two per match) → **defend** (two per match) → **judge** (one per
@@ -225,8 +231,8 @@ solution file you read in the whole run. Give the user:
 1. **The winning solution**, in full.
 2. **Why it won**: the attacks it survived, from `winner`, as a short list. Its card on one line
    (reasoning mode + workflow + strategy).
-3. **Rounds**: for example "7 rounds, 100 agents in, 1 left." After `shape --take`: no bracket, the
-   user took the shape judge's first pick.
+3. **Rounds**: for example "7 rounds, 100 agents in, 1 left." After `shape --take` or with `--pick`:
+   no bracket, the champion is the shape judge's first pick.
 4. **The shape**: one line from `winner`: converged, diverged or varied, and where the champion
    ranked in the shape judge's sample.
 5. **Against the answer you rejected**, if there was one: the final check's scores, honestly. If the

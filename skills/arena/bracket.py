@@ -65,6 +65,7 @@ SCREEN_KEEP = 2            # the best of each group that enter the bracket
 SHAPE_SAMPLE = 10          # at most this many solutions for the shape judge
 SHAPES = ("converged", "diverged", "varied")
 RANKED_RUNNERS_UP = 3      # a champion the shape judge ranked first: the editor borrows from the next 3
+PICK_AGENTS = 6            # --pick: no bracket, the shape judge's first pick is the champion
 DEFAULT_PARALLEL = 10
 DEFAULT_TIMEOUT = 1200     # seconds per sub-agent job in `run`
 JUDGE_TRIES = 3
@@ -345,7 +346,7 @@ def bracket_n(state):
     return state.get("bracket_n") or state["agents_n"]
 
 
-def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False, screen=False):
+def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False, screen=False, pick=False):
     run_dir = os.path.abspath(run_dir)
     ids = agent_ids(n)
     agents = {}
@@ -378,8 +379,9 @@ def new_state(n, seed, data, run_dir, wave=DEFAULT_WAVE, has_baseline=False, scr
         "shape": {"sample": shape_sample(ids, seed), "result": None, "decision": None} if n > 1 else None,
         "screen": {"groups": screen_groups(ids, seed), "result": None} if screen else None,
         "bracket_n": screen_entrants(n) if screen else n,
+        "pick": bool(pick),
     }
-    if not screen:
+    if not screen and not pick:
         open_round(state, ids)
     return state
 
@@ -535,7 +537,7 @@ def shape_stopped(state):
 
 def champion_taken(state):
     """True when the champion is the shape judge's first pick, with no bracket."""
-    return (state.get("shape") or {}).get("decision") == "take"
+    return (state.get("shape") or {}).get("decision") in ("take", "pick")
 
 
 def _shape_verdict(path, sample):
@@ -571,7 +573,8 @@ def _shape_verdict(path, sample):
 
 def collect_shape(state):
     """Read the shape judge's verdict. Varied goes on to the bracket; converged and diverged
-    stop the run until the user decides (`shape --take` or `shape --ack`)."""
+    stop the run until the user decides (`shape --take` or `shape --ack`). With --pick the first
+    pick is the champion, and only diverged stops."""
     sh = state["shape"]
     path = shape_out(state["dir"])
     if not _has_output(path):
@@ -582,19 +585,22 @@ def collect_shape(state):
         os.replace(path, path + ".unreadable")
         return [("shape", "unreadable", str(e))]
     res = sh["result"]
-    if res["shape"] == "varied":
+    if state.get("pick"):
+        if res["shape"] != "diverged":
+            take_first(state, "pick")
+    elif res["shape"] == "varied":
         sh["decision"] = "bracket"
     return [("shape", "recorded", "%s, %d reading(s), %s first%s"
              % (res["shape"], len(res["readings"]), res["ranking"][0],
                 "" if sh["decision"] else ". The run stops until the user decides"))]
 
 
-def take_first(state):
-    """The user took the shape judge's first pick: it is the champion, and the screening and
-    the bracket are skipped. The synthesis and the final check still run."""
+def take_first(state, decision="take"):
+    """The shape judge's first pick is the champion (the user took it, or --pick): the screening
+    and the bracket are skipped. The synthesis and the final check still run."""
     sh = state["shape"]
     champ = sh["result"]["ranking"][0]
-    sh["decision"] = "take"
+    sh["decision"] = decision
     for aid, a in state["agents"].items():
         if aid != champ:
             a["alive"], a["eliminated_in"], a["eliminated_by"] = False, 0, "shape"
@@ -663,8 +669,8 @@ def collect_screen(state):
 
 def runners_up(state):
     """The synthesis editor borrows from these. After a bracket: the agents eliminated in the
-    last two rounds, latest first (the finalist and the semifinalists). After `shape --take`:
-    the next RANKED_RUNNERS_UP in the shape judge's ranking."""
+    last two rounds, latest first (the finalist and the semifinalists). After `shape --take` or
+    with --pick: the next RANKED_RUNNERS_UP in the shape judge's ranking."""
     if champion_taken(state):
         return state["shape"]["result"]["ranking"][1:1 + RANKED_RUNNERS_UP]
     last = rounds_played(state)
@@ -1296,14 +1302,14 @@ def plan_rows(n, wave=DEFAULT_WAVE):
     return rows
 
 
-def plan_totals(n, wave=DEFAULT_WAVE, screen=False):
+def plan_totals(n, wave=DEFAULT_WAVE, screen=False, pick=False):
     shape = 1 if n > 1 else 0
     groups = math.ceil(n / SCREEN_GROUP) if screen else 0
     entrants = screen_entrants(n) if screen else n
-    rows = plan_rows(entrants, wave)
+    rows = [] if pick else plan_rows(entrants, wave)
     calls = n + shape + groups + sum(r["calls"] for r in rows)
     waves = math.ceil(n / wave) + shape + math.ceil(groups / wave) + sum(r["waves"] for r in rows)
-    return {"agents": n, "shape": shape, "screen_groups": groups, "entrants": entrants, "rounds": len(rows),
+    return {"agents": n, "pick": pick, "shape": shape, "screen_groups": groups, "entrants": entrants, "rounds": len(rows),
             "calls": calls, "waves": waves, "rows": rows}
 
 
@@ -1501,6 +1507,14 @@ def _stop(signum, frame):
 def _agents_arg(args):
     if sum((args.quick, args.full, args.agents is not None)) > 1:
         raise ArenaError("pass only one of --quick, --full and --agents")
+    if args.pick:
+        if args.full or args.quick or args.screen:
+            raise ArenaError("--pick has no bracket: it takes --agents 2 to %d, without --full, --quick or --screen"
+                             % SHAPE_SAMPLE)
+        n = PICK_AGENTS if args.agents is None else args.agents
+        if not 2 <= n <= SHAPE_SAMPLE:
+            raise ArenaError("--pick takes 2 to %d agents: the shape judge reads every one" % SHAPE_SAMPLE)
+        return n
     if args.full:
         return FULL_AGENTS
     if args.quick:
@@ -1518,11 +1532,14 @@ def cmd_plan(args):
     if n < 1:
         raise ArenaError("--agents must be at least 1")
     _check_screen(n, args.screen)
-    t = plan_totals(n, args.wave, args.screen)
+    t = plan_totals(n, args.wave, args.screen, args.pick)
     if args.json:
         print(json.dumps(t, indent=1))
         return 0
-    print("%d agents, %d rounds, waves of %d" % (n, t["rounds"], args.wave))
+    if args.pick:
+        print("%d agents, pick mode: no bracket, waves of %d" % (n, args.wave))
+    else:
+        print("%d agents, %d rounds, waves of %d" % (n, t["rounds"], args.wave))
     print("")
     print("  round  alive  matches  bye  sub-agent calls  waves")
     print("  spawn  %5d  %7s  %3s  %15d  %5d" % (n, "-", "-", n, math.ceil(n / args.wave)))
@@ -1536,6 +1553,12 @@ def cmd_plan(args):
               % (r["round"], r["alive"], r["matches"], "yes" if r["bye"] else "-", r["calls"], r["waves"]))
     print("  total                     %15d  %5d" % (t["calls"], t["waves"]))
     print("")
+    if args.pick:
+        print("  the shape judge reads all %d solutions and ranks them; its first pick is the champion" % n)
+        print("  diverged (the solutions read the task in different ways) stops the run for the user")
+        print("  plus %d calls with --synth, and 1 for the final check when there is a rejected answer to beat"
+              % (1 + PANEL_JUDGES))
+        return 0
     print("  alive per round: %s" % _sizes_line(t))
     if t["shape"]:
         print("  shape check: one judge reads %d of the %d solutions; converged or diverged stops the run"
@@ -1593,7 +1616,8 @@ def cmd_init(args):
     with open(rubric, encoding="utf-8") as src, \
             open(os.path.join(d, "rubric.md"), "w", encoding="utf-8") as dst:
         dst.write(src.read())
-    state = new_state(n, seed, data, d, wave=args.wave, has_baseline=bool(baseline), screen=args.screen)
+    state = new_state(n, seed, data, d, wave=args.wave, has_baseline=bool(baseline), screen=args.screen,
+                      pick=args.pick)
     state["rubric"] = args.rubric or "default"
     state["weights"] = weights
     state["models"] = {"competitor": args.model, "judge": args.judge_model or args.model}
@@ -1604,7 +1628,7 @@ def cmd_init(args):
         os.makedirs(ROOT, exist_ok=True)
         with open(os.path.join(ROOT, LATEST), "w", encoding="utf-8") as fh:
             fh.write(d + "\n")
-    t = plan_totals(n, args.wave, args.screen)
+    t = plan_totals(n, args.wave, args.screen, args.pick)
     extras, calls, waves = [], t["calls"], t["waves"]
     if args.synth and n > 1:
         extras.append("the synthesis")
@@ -1615,9 +1639,10 @@ def cmd_init(args):
     print("arena ready: %s" % d)
     print("seed %s. %d agents, %d distinct cards dealt from %d, no repeats."
           % (seed, n, n, combo_count(data)))
-    print("%d rounds (%s). %d sub-agent calls in %d waves of %d%s."
-          % (t["rounds"], _sizes_line(t), calls, waves, args.wave,
-             ", including " + " and ".join(extras) if extras else ""))
+    print("%s. %d sub-agent calls in %d waves of %d%s."
+          % ("No bracket: the shape judge's first pick is the champion" if args.pick
+             else "%d rounds (%s)" % (t["rounds"], _sizes_line(t)),
+             calls, waves, args.wave, ", including " + " and ".join(extras) if extras else ""))
     print("next: %s" % _cmd(state["dir"], "next"))
     return 0
 
@@ -1629,7 +1654,8 @@ def print_flags(fl):
 
 
 _DECISIONS = {"bracket": "the bracket runs", "ack": "the user said run the bracket",
-              "take": "the user took the first pick, with no bracket"}
+              "take": "the user took the first pick, with no bracket",
+              "pick": "pick mode, so the first pick is the champion"}
 
 
 def shape_lines(state):
@@ -1658,7 +1684,8 @@ def shape_stop_lines(state):
     return ["The solutions read the task in different ways. Show the user the readings and ask which one "
             "they meant. Launch nothing before they answer.",
             "  one of them: stop here, and start a new run with the task made clear.",
-            "  run the bracket anyway: %s" % _cmd(d, "shape", "--ack")]
+            "  %s anyway: %s" % ("go on with the first pick" if state.get("pick") else "run the bracket",
+                                 _cmd(d, "shape", "--ack"))]
 
 
 def cmd_next(args):
@@ -1666,7 +1693,9 @@ def cmd_next(args):
     phase, left, jobs = next_action(state)
     rd = current_round(state)
     total_rounds = len(bracket_sizes(bracket_n(state))) - 1
-    if phase == "spawn":
+    if phase == "spawn" and state.get("pick"):
+        print("spawn: %d competitors, then the shape judge picks one" % state["agents_n"])
+    elif phase == "spawn":
         print("spawn: %d competitors, then %s%d round(s)"
               % (state["agents_n"], "screening to %d, then " % bracket_n(state) if state.get("screen") else "",
                  total_rounds))
@@ -1676,7 +1705,8 @@ def cmd_next(args):
     elif rd:
         print("round %d of %d, %d alive" % (rd["n"], total_rounds, len(rd["alive"])))
     elif state["champion"]:
-        print("champion: %s after %d round(s)" % (state["champion"], rounds_played(state)))
+        print("champion: %s, %s" % (state["champion"], "the shape judge's first pick" if champion_taken(state)
+                                    else "after %d round(s)" % rounds_played(state)))
     if phase == "flags":
         print("STOP: flags.")
         print_flags(flags(state))
@@ -1790,6 +1820,8 @@ def cmd_shape(args):
                              "ways: start a new run with the task made clear, or run the bracket with --ack")
         if args.take:
             take_first(state)
+        elif state.get("pick"):
+            take_first(state, "pick")
         else:
             sh["decision"] = "ack"
         save_state(state)
@@ -1977,7 +2009,8 @@ def cmd_winner(args):
     print("solution  %s" % rep["solution"])
     sp = rep["shape"]
     if champion_taken(state):
-        print("rounds    none: the user took the shape judge's first pick of %d, %d agents in" % (sp["of"], rep["agents"]))
+        print("rounds    none: %s the shape judge's first pick of %d, %d agents in"
+              % ("pick mode took" if sp["decision"] == "pick" else "the user took", sp["of"], rep["agents"]))
     else:
         print("rounds    %d played, %d agents in, 1 left, %d match(es) won"
               % (rep["rounds"], rep["agents"], rep["matches_won"]))
@@ -2080,6 +2113,7 @@ def build_parser():
     s.add_argument("--full", action="store_true")
     s.add_argument("--wave", type=int, default=DEFAULT_WAVE)
     s.add_argument("--screen", action="store_true")
+    s.add_argument("--pick", action="store_true")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_plan)
 
@@ -2099,6 +2133,9 @@ def build_parser():
                    % (SCREEN_GROUP, SCREEN_KEEP))
     s.add_argument("--synth", action="store_true",
                    help="after the bracket, let an editor borrow from the runners-up; 3 blind judges keep the better version")
+    s.add_argument("--pick", action="store_true",
+                   help="no bracket: %d to %d agents (default %d), the shape judge's first pick is the champion"
+                   % (2, SHAPE_SAMPLE, PICK_AGENTS))
     s.add_argument("--wave", type=int, default=DEFAULT_WAVE, help="parallel sub-agents per wave (default 10)")
     s.set_defaults(func=cmd_init)
 
