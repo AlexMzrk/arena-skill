@@ -18,14 +18,16 @@ How to judge:
    - "converged": one reading, and the solutions reach about the same answer, with the same key decisions. A contest would mostly polish one answer.
    - "diverged": two or more readings that cannot all be what the user meant. The task is ambiguous, and a contest would compare answers to different questions.
    - "varied": one reading, or readings that differ only in detail, with real differences in approach or quality. A contest is worth it.
-4. Rank all {{count}} solutions, best first, with no ties, by the rubric's criteria and weights, judged against the task. A solution with a flaw you have verified that makes it wrong or unusable for the task ranks below every solution without one. A solution that says NO OUTPUT ranks last.
-5. Judge the work, not the writing about the work. A note says what its author meant; the solution shows what it did. Length is not quality. You do not know anyone's strategy and should not guess it.
-6. Do not create, edit or delete any file except the verdict and the flag file. If the task is code and running something settles a question, do it only inside {{arena_dir}}/scratch/{{job}}/, never in the user's project.
+4. Check whether the solutions share one reading only because the task leaves the question open: their notes call the task ambiguous or underspecified, or reject the same other readings. A user who meant one of those other readings would get none of these solutions. If so, write in place of null in "assumption": {"reading": "the reading they all took, in one line", "alternatives": ["up to 3 other readings the notes name, one line each"]}. Leave it null when the task itself settles the reading, and always with "diverged".
+5. Rank all {{count}} solutions, best first, with no ties, by the rubric's criteria and weights, judged against the task. A solution with a flaw you have verified that makes it wrong or unusable for the task ranks below every solution without one. A solution that says NO OUTPUT ranks last.
+6. Judge the work, not the writing about the work. A note says what its author meant; the solution shows what it did. Length is not quality. You do not know anyone's strategy and should not guess it.
+7. Do not create, edit or delete any file except the verdict and the flag file. If the task is code and running something settles a question, do it only inside {{arena_dir}}/scratch/{{job}}/, never in the user's project.
 
 Write this JSON, and nothing else, to {{out}}:
 {
   "shape": "converged, diverged or varied",
   "readings": [{"reading": "one line: the task as these solutions read it", "ids": ["every id that reads it so"]}],
+  "assumption": null,
   "ranking": ["all {{count}} ids above, best first"],
   "reason": "one sentence: why this shape, and what put your first one ahead"
 }

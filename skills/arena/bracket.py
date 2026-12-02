@@ -530,7 +530,7 @@ def shape_open(state):
 
 
 def shape_stopped(state):
-    """True when the shape judge said converged or diverged and the user has not decided yet."""
+    """True when the shape check stopped the run and the user has not decided yet."""
     sh = state.get("shape")
     return bool(sh and sh.get("result") and not sh.get("decision"))
 
@@ -538,6 +538,16 @@ def shape_stopped(state):
 def champion_taken(state):
     """True when the champion is the shape judge's first pick, with no bracket."""
     return (state.get("shape") or {}).get("decision") in ("take", "pick")
+
+
+def _assumption(raw):
+    """The reading every solution took because the task leaves it open, or None. A malformed
+    one is dropped, not rerun: it is optional, and a rerun costs a call."""
+    if not isinstance(raw, dict) or not str(raw.get("reading") or "").strip():
+        return None
+    alts = raw.get("alternatives") if isinstance(raw.get("alternatives"), list) else []
+    return {"reading": str(raw["reading"]).strip()[:300],
+            "alternatives": [str(a).strip()[:200] for a in alts if str(a).strip()][:3]}
 
 
 def _shape_verdict(path, sample):
@@ -568,13 +578,15 @@ def _shape_verdict(path, sample):
             readings.append({"reading": text[:300], "ids": ids(r.get("ids"))})
     if not readings:
         raise ArenaError("verdict has no readings")
-    return {"shape": shape, "readings": readings, "ranking": ranking, "reason": str(v.get("reason") or "")[:400]}
+    return {"shape": shape, "readings": readings,
+            "assumption": None if shape == "diverged" else _assumption(v.get("assumption")),
+            "ranking": ranking, "reason": str(v.get("reason") or "")[:400]}
 
 
 def collect_shape(state):
-    """Read the shape judge's verdict. Varied goes on to the bracket; converged and diverged
-    stop the run until the user decides (`shape --take` or `shape --ack`). With --pick the first
-    pick is the champion, and only diverged stops."""
+    """Read the shape judge's verdict. Varied goes on to the bracket; converged, diverged and a
+    shared assumption stop the run until the user decides (`shape --take` or `shape --ack`).
+    With --pick the first pick is the champion, and only diverged stops."""
     sh = state["shape"]
     path = shape_out(state["dir"])
     if not _has_output(path):
@@ -588,11 +600,11 @@ def collect_shape(state):
     if state.get("pick"):
         if res["shape"] != "diverged":
             take_first(state, "pick")
-    elif res["shape"] == "varied":
+    elif res["shape"] == "varied" and not res["assumption"]:
         sh["decision"] = "bracket"
-    return [("shape", "recorded", "%s, %d reading(s), %s first%s"
-             % (res["shape"], len(res["readings"]), res["ranking"][0],
-                "" if sh["decision"] else ". The run stops until the user decides"))]
+    return [("shape", "recorded", "%s, %d reading(s), %s%s first%s"
+             % (res["shape"], len(res["readings"]), "a shared assumption, " if res["assumption"] else "",
+                res["ranking"][0], "" if sh["decision"] else ". The run stops until the user decides"))]
 
 
 def take_first(state, decision="take"):
@@ -1665,6 +1677,11 @@ def shape_lines(state):
     lines = ["shape: %s. A judge read %d of the %d solutions." % (res["shape"], len(sh["sample"]), state["agents_n"])]
     for k, r in enumerate(res["readings"], start=1):
         lines.append("  reading %d (%s): %s" % (k, ", ".join(r["ids"]) or "no ids", r["reading"]))
+    asm = res.get("assumption")
+    if asm:
+        lines.append("  assumed: every solution took this reading, which the task leaves open: %s" % asm["reading"])
+        if asm["alternatives"]:
+            lines.append("  other readings: %s" % "; ".join(asm["alternatives"]))
     lines.append("  first pick: %s. %s" % (res["ranking"][0], res["reason"]))
     if sh["decision"]:
         lines.append("  decided: %s" % _DECISIONS[sh["decision"]])
@@ -1674,13 +1691,25 @@ def shape_lines(state):
 def shape_stop_lines(state):
     """The choice the user gets when the shape check stopped the run."""
     d, res = state["dir"], state["shape"]["result"]
+    other = "  another reading: stop here, and start a new run with the task made clear."
     if res["shape"] == "converged":
         skipped = sum(r["calls"] for r in plan_rows(bracket_n(state))) + len((state.get("screen") or {}).get("groups") or [])
-        return ["The solutions agree. Tell the user and ask: take the first pick now, or run the bracket. "
-                "Launch nothing before they answer.",
-                "  take %s as the champion, with no bracket (%d sub-agent calls fewer): %s"
-                % (res["ranking"][0], skipped, _cmd(d, "shape", "--take")),
-                "  run the bracket: %s" % _cmd(d, "shape", "--ack")]
+        lines = ["The solutions agree. Tell the user and ask: take the first pick now, or run the bracket. "
+                 "Launch nothing before they answer.",
+                 "  take %s as the champion, with no bracket (%d sub-agent calls fewer): %s"
+                 % (res["ranking"][0], skipped, _cmd(d, "shape", "--take")),
+                 "  run the bracket: %s" % _cmd(d, "shape", "--ack")]
+        if res.get("assumption"):
+            lines[0] = ("The solutions agree, on a reading the task leaves open. Tell the user and ask: is that "
+                        "reading what they meant? Then: take the first pick now, or run the bracket. Launch "
+                        "nothing before they answer.")
+            lines.append(other)
+        return lines
+    if res.get("assumption"):
+        return ["Every solution took the same reading, and the task leaves it open. Show the user that reading "
+                "and the other ones, and ask whether it is what they meant. Launch nothing before they answer.",
+                "  yes, run the bracket: %s" % _cmd(d, "shape", "--ack"),
+                other]
     return ["The solutions read the task in different ways. Show the user the readings and ask which one "
             "they meant. Launch nothing before they answer.",
             "  one of them: stop here, and start a new run with the task made clear.",
@@ -1925,7 +1954,8 @@ def cmd_status(args):
     alive = alive_ids(state)
     sh = state.get("shape")
     if args.json:
-        shape = {"shape": (sh["result"] or {}).get("shape"), "decision": sh["decision"]} if sh else None
+        shape = {"shape": (sh["result"] or {}).get("shape"), "assumption": (sh["result"] or {}).get("assumption"),
+                 "decision": sh["decision"]} if sh else None
         print(json.dumps({"dir": state["dir"], "seed": state["seed"], "agents": state["agents_n"],
                           "alive": len(alive), "eliminated": state["agents_n"] - len(alive),
                           "champion": state["champion"], "shape": shape, "rounds": rows,
@@ -1935,8 +1965,9 @@ def cmd_status(args):
     print("seed %s, %d agents, waves of %d, %d distinct cards available"
           % (state["seed"], state["agents_n"], state["wave"], state["cards_available"]))
     if sh:
-        print("shape: %s" % ("open" if not sh["result"] else "%s, %s" % (
-            sh["result"]["shape"], _DECISIONS.get(sh["decision"], "stopped until the user decides"))))
+        print("shape: %s" % ("open" if not sh["result"] else "%s, %s%s" % (
+            sh["result"]["shape"], "a shared assumption, " if sh["result"].get("assumption") else "",
+            _DECISIONS.get(sh["decision"], "stopped until the user decides"))))
     scr = state.get("screen")
     if scr:
         print("screen: %d groups, %s" % (len(scr["groups"]), "%d went on" % bracket_n(state) if scr["result"] else "open"))
@@ -1982,7 +2013,8 @@ def winner_report(state):
     sh = state.get("shape")
     if sh and sh.get("result"):
         res = sh["result"]
-        shape = {"shape": res["shape"], "readings": res["readings"], "decision": sh["decision"],
+        shape = {"shape": res["shape"], "readings": res["readings"], "assumption": res.get("assumption"),
+                 "decision": sh["decision"],
                  "rank": res["ranking"].index(champ) + 1 if champ in res["ranking"] else None,
                  "of": len(res["ranking"]), "reason": res["reason"]}
     return {"champion": champ, "card": agent["card"], "card_line": _card_line(agent["card"]), "shape": shape,
@@ -2019,6 +2051,10 @@ def cmd_winner(args):
               % (sp["shape"], len(sp["readings"]),
                  "ranked %d of %d" % (sp["rank"], sp["of"]) if sp["rank"] else "not in the judge's sample",
                  sp["reason"]))
+        if sp["assumption"]:
+            print("  assumed  every solution took one reading the task leaves open: %s%s"
+                  % (sp["assumption"]["reading"], ". Other readings: %s" % "; ".join(sp["assumption"]["alternatives"])
+                     if sp["assumption"]["alternatives"] else ""))
     if rep["screen"]:
         sc = rep["screen"]
         print("  screen   ranked %d of %d in its group. %s" % (sc["rank"], sc["of"], sc["reason"]))

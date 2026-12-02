@@ -610,7 +610,9 @@ if job["kind"] == "competitor":
 elif job["kind"] == "shape":
     ids, shape = job["sample"], os.environ.get("FAKE_SHAPE") or "varied"
     halves = [ids[::2], ids[1::2]] if shape == "diverged" else [ids]
+    assumed = {"reading": "the obvious reading", "alternatives": ["another reading"]} if os.environ.get("FAKE_ASSUME") else None
     put(job["outputs"][0], json.dumps({"shape": shape, "ranking": sorted(ids, reverse=True), "reason": "fake",
+                                       "assumption": assumed,
                                        "readings": [{"reading": "reading %%d" %% k, "ids": h} for k, h in enumerate(halves, 1)]}))
 elif job["kind"] == "attacker":
     put(job["outputs"][0], "ATTACK 1 [MINOR] short\n")
@@ -645,11 +647,11 @@ class HeadlessRun(TempDir):
         self.log = os.path.join(self.tmp, "calls.jsonl")
         self.d = os.path.join(self.tmp, "run")
 
-    def run_arena(self, *init, fail="", lack="", same="", flag="", shape=""):
+    def run_arena(self, *init, fail="", lack="", same="", flag="", shape="", assume=""):
         if not os.path.exists(os.path.join(self.d, "arena.json")):
             self.ok("init", "--seed", 3, "--task", "t", "--dir", self.d, *init)
         env = dict(os.environ, FAKE_LOG=self.log, FAKE_FAIL=fail, FAKE_LACK=lack, FAKE_SYNTH_SAME=same,
-                   FAKE_FLAG=flag, FAKE_SHAPE=shape)
+                   FAKE_FLAG=flag, FAKE_SHAPE=shape, FAKE_ASSUME=assume)
         return subprocess.run([sys.executable, BRACKET, "run", "--dir", self.d, "--claude", self.fake, "--parallel", "4"],
                               capture_output=True, text=True, env=env)
 
@@ -830,6 +832,19 @@ class HeadlessRun(TempDir):
         self.assertIn("rounds    none: pick mode took the shape judge's first pick of 6",
                       self.ok("winner", "--dir", self.d))
 
+    def test_a_shared_assumption_stops_a_bracket_run_but_not_a_pick(self):
+        r = self.run_arena("--agents", 4, assume="1")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("assumed: every solution took this reading", r.stdout)
+        self.assertIn("other readings: another reading", r.stdout)
+        self.d = os.path.join(self.tmp, "pick")
+        r = self.run_arena("--pick", "--agents", 4, assume="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("assumed  every solution took one reading the task leaves open: the obvious reading. "
+                      "Other readings: another reading", self.ok("winner", "--dir", self.d))
+        rep = json.loads(self.ok("winner", "--json", "--dir", self.d))
+        self.assertEqual(rep["shape"]["assumption"]["alternatives"], ["another reading"])
+
     def test_pick_mode_goes_on_when_converged(self):
         r = self.run_arena("--pick", "--agents", 4, shape="converged")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -928,11 +943,14 @@ class Screening(TempDir):
         self.assertEqual(sorted(state["rounds"][0]["alive"]), sorted([g1[3], g1[1], g2[0], g2[1]]))
 
 
+ASSUMED_ANY = {"reading": "some reading", "alternatives": ["other"]}
+
+
 class ShapeCheck(TempDir):
     """One judge after the spawn: varied goes on, converged and diverged stop for the user."""
 
-    def start(self, n, *extra):
-        d = os.path.join(self.tmp, "run")
+    def start(self, n, *extra, name="run"):
+        d = os.path.join(self.tmp, name)
         self.ok("init", "--agents", n, "--seed", 4, "--task", "t", "--dir", d, *extra)
         os.makedirs(os.path.join(d, "r0"))
         for aid in load(d)["agents"]:
@@ -940,12 +958,14 @@ class ShapeCheck(TempDir):
             write(B.why_out(d, aid), "Reading: t\nApproach: %s\nRejected: none\n" % aid)
         return d
 
-    def verdict(self, d, shape, readings=None, ranking=None):
+    def verdict(self, d, shape, readings=None, ranking=None, assumption=None):
         sample = load(d)["shape"]["sample"]
         write(B.shape_out(d), json.dumps({
             "shape": shape, "readings": readings or [{"reading": "the task as asked", "ids": sample}],
-            "ranking": sample if ranking is None else ranking, "reason": "fake reason"}))
+            "assumption": assumption, "ranking": sample if ranking is None else ranking, "reason": "fake reason"}))
         return sample
+
+    ASSUMED = {"reading": "Euclidean distance between points", "alternatives": ["edit distance", "haversine", "x", "y"]}
 
     def test_sample_is_at_most_10_and_fixed_by_the_seed(self):
         data = B.load_strategies()
@@ -1030,6 +1050,43 @@ class ShapeCheck(TempDir):
         self.ok("shape", "--ack", "--dir", d)
         self.assertIn("NEXT: attack", self.ok("next", "--dir", d))
         self.assertIn("shape: diverged, the user said run the bracket", self.ok("status", "--dir", d))
+
+    def test_a_shared_assumption_stops_a_bracket_run(self):
+        d = self.start(4)
+        self.verdict(d, "varied", assumption=self.ASSUMED)
+        self.assertIn("a shared assumption, ", self.ok("collect", "--dir", d))
+        out = self.ok("next", "--dir", d)
+        self.assertIn("STOP: shape.", out)
+        self.assertIn("assumed: every solution took this reading, which the task leaves open: Euclidean", out)
+        self.assertIn("other readings: edit distance; haversine; x\n", out, "at most 3 alternatives")
+        self.assertIn("yes, run the bracket:", out)
+        self.assertIn("another reading: stop here", out)
+        self.assertNotIn("--take", out)
+        self.assertEqual(cli("shape", "--take", "--dir", d).returncode, 2, "--take stays converged only")
+        self.assertIn("shape: varied, a shared assumption, stopped until the user decides", self.ok("status", "--dir", d))
+        self.ok("shape", "--ack", "--dir", d)
+        self.assertIn("NEXT: attack", self.ok("next", "--dir", d))
+
+    def test_a_converged_stop_names_the_assumption(self):
+        d = self.start(4)
+        self.verdict(d, "converged", assumption=self.ASSUMED)
+        self.ok("collect", "--dir", d)
+        out = self.ok("next", "--dir", d)
+        self.assertIn("The solutions agree, on a reading the task leaves open.", out)
+        self.assertIn(" shape --take ", out)
+        self.assertIn("another reading: stop here", out)
+
+    def test_a_malformed_or_diverged_assumption_is_dropped(self):
+        for k, (shape, assumption) in enumerate((("varied", "just a string"), ("varied", {"reading": " "}),
+                                                 ("diverged", ASSUMED_ANY))):
+            d = self.start(4, name="run%d" % k)
+            sample = load(d)["shape"]["sample"]
+            readings = [{"reading": "one", "ids": sample[:2]}, {"reading": "two", "ids": sample[2:]}]
+            self.verdict(d, shape, readings=readings if shape == "diverged" else None, assumption=assumption)
+            self.ok("collect", "--dir", d)
+            self.assertIsNone(load(d)["shape"]["result"]["assumption"], k)
+            if shape == "varied":
+                self.assertIn("NEXT: attack", self.ok("next", "--dir", d), "a dropped assumption does not stop")
 
     def test_a_bad_verdict_is_set_aside_and_rerun(self):
         d = self.start(4)

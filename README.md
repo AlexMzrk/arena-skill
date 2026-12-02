@@ -96,9 +96,11 @@ page says.
    the same way, the bracket runs. If they all reach about the same answer, the run stops and asks
    you: take the judge's first pick now and skip the bracket, or run it anyway. If they read the
    task in different ways, it stops and shows you the readings, so you can say which one you meant
-   before the bracket compares answers to different questions. One call. With `--pick` there is no
-   bracket at all: the judge reads every solution, and its first pick is the champion unless the
-   field read the task in different ways.
+   before the bracket compares answers to different questions. If they all took the same reading
+   only because the task leaves it open (their notes say so), it stops too, names that reading and
+   the others, and asks if that is what you meant. One call. With `--pick` there is no bracket at
+   all: the judge reads every solution, and its first pick is the champion unless the field read the
+   task in different ways; a shared assumption is only reported with the result.
 3. **Attack.** Solutions are paired, and the pairing avoids putting two agents with the same
    reasoning mode against each other. Each side attacks the other's solution through its own card:
    what is wrong, what requirement it missed, the exact input that breaks it. Up to 7 attacks,
@@ -270,7 +272,9 @@ winning answer. Applying them is your call, and the skill asks. `.arena/` gets i
 pick costs quality, which is why a bracket run stops and asks instead of deciding for you, and why
 `--pick` is for everyday tasks. Saying "run the bracket" always runs the full bracket. The notes the
 competitors write go to that judge and to the synthesis editor only: the bracket's judges never see
-them.
+them. Competitors that share one model tend to take the same reading of a vague task, so the check
+also looks for a reading they all took because the task leaves it open. It finds one only when the
+notes admit it.
 
 **The same seed gives the same cards and the same bracket.** Not the same answers. The model is not
 deterministic.

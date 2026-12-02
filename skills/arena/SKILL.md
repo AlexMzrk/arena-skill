@@ -181,8 +181,9 @@ exits 3. Show the user what `ARENA flags` lists and ask whether to go on. Yes: r
 
 **The shape check.** After the spawn, one judge reads up to 10 solutions with their authors' notes,
 says how they read the task, and ranks them. If they differ in approach but read the task the same
-way ("varied"), the run goes on. Two shapes stop the run once: `next` prints STOP, and `run` exits
-4. Show the user the readings and the first pick that `next` (or `ARENA shape`) prints, and ask:
+way ("varied"), the run goes on. Three cases stop the run once: `next` prints STOP, and `run` exits
+4. Show the user the readings, any "assumed" line and the first pick that `next` (or `ARENA shape`)
+prints, and ask:
 
 - **converged**, the solutions agree: take the first pick now, with no bracket
   (`ARENA shape --take`; `--synth` and the final check still run), or run the bracket
@@ -190,9 +191,14 @@ way ("varied"), the run goes on. Two shapes stop the run once: `next` prints STO
 - **diverged**, the solutions read the task in different ways: which reading did the user mean? For
   one of them, stop there and start a new run with the task made clear. To run the bracket anyway:
   `ARENA shape --ack`.
+- **a shared assumption**: varied, but every solution took one reading that the task leaves open,
+  and `next` prints it as "assumed", with the other readings. Is that the reading the user meant?
+  Yes: `ARENA shape --ack` runs the bracket. Another one: stop there, and start a new run with the
+  task made clear. With converged, the same line comes with the converged stop: ask about it first.
 
 With `--pick` there is no bracket: the first pick is the champion as soon as the shape is in, with
-no stop. Only diverged stops, as above, and `ARENA shape --ack` then goes on with the first pick.
+no stop. Only diverged stops, as above, and `ARENA shape --ack` then goes on with the first pick. A
+shared assumption does not stop a `--pick` run: report it with the result.
 
 Only the user decides. Never run `shape --take` or `shape --ack` before they answer.
 
@@ -234,7 +240,8 @@ solution file you read in the whole run. Give the user:
 3. **Rounds**: for example "7 rounds, 100 agents in, 1 left." After `shape --take` or with `--pick`:
    no bracket, the champion is the shape judge's first pick.
 4. **The shape**: one line from `winner`: converged, diverged or varied, and where the champion
-   ranked in the shape judge's sample.
+   ranked in the shape judge's sample. If `winner` prints "assumed", say which reading every solution
+   took, and name the other readings.
 5. **Against the answer you rejected**, if there was one: the final check's scores, honestly. If the
    old answer scored higher, say so plainly and show both.
 6. **The synthesis**, with `--synth`: one line from `winner`, saying whether the edited version beat
